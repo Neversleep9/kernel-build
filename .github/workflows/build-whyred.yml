@@ -23,34 +23,39 @@ jobs:
           sudo apt-get install -y \
             bc bison flex libssl-dev libelf-dev libncurses-dev \
             build-essential gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            python3 python-is-python3 zip unzip ccache
-
-      - name: Clone Proton Clang
-        run: git clone --depth=1 https://github.com/kdrag0n/proton-clang.git clang
+            python3 python-is-python3 zip unzip ccache \
+            clang-13
 
       - name: Configure whyred_defconfig
         run: |
-          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          make -C kernel O=out ARCH=arm64 whyred_defconfig
+          make -C kernel O=out ARCH=arm64 CC=clang-13 whyred_defconfig
           grep -qx 'CONFIG_INPUT_QTI_HAPTICS=y' kernel/out/.config
           grep -qx '# CONFIG_XIAOMI_NEW_CAMERA_BLOBS is not set' kernel/out/.config
           grep -qx '# CONFIG_XIAOMI_MIUI_Q_CAMERA_BLOBS is not set' kernel/out/.config
 
+      - name: Ganti nama kernel
+        run: |
+          rm -f kernel/localversion*
+          kernel/scripts/config --file kernel/out/.config \
+            --set-str LOCALVERSION "-Soda_kernel-v1-QTI-Oldcam" \
+            -d LOCALVERSION_AUTO
+
       - name: Build Image.gz-dtb
         run: |
-          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
           make -j"$(nproc --all)" -C kernel O=out \
             ARCH=arm64 \
-            CC=clang \
+            CC=clang-13 \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LOCALVERSION= \
             Image.gz-dtb
 
       - name: Verify output
         run: |
+          cat kernel/out/include/config/kernel.release
           ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
           find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -exec ls -lh {} \;
           test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
@@ -72,7 +77,7 @@ jobs:
           ### AnyKernel setup
           # global properties
           properties() { '
-          kernel.string=San-Kernel whyred (oldcam + QTI haptic)
+          kernel.string=Soda_kernel v1 (QTI + Oldcam)
           do.devicecheck=1
           do.modules=0
           do.systemless=1
