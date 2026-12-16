@@ -2,12 +2,6 @@ name: Build whyred (oldcam + QTI haptic)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - android-4.4-stable
-    paths:
-      - '.github/workflows/build-whyred.yml'
-      - 'arch/arm64/configs/whyred_defconfig'
 
 permissions:
   contents: read
@@ -16,8 +10,12 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout kernel
+      - name: Checkout kernel (android-4.4-stable)
         uses: actions/checkout@v4
+        with:
+          repository: Neversleep9/android_kernel_xiaomi_sdm660_44
+          ref: android-4.4-stable
+          path: kernel
 
       - name: Install build dependencies
         run: |
@@ -33,17 +31,17 @@ jobs:
       - name: Configure whyred_defconfig
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          make O=out ARCH=arm64 whyred_defconfig
-          grep -qx 'CONFIG_INPUT_QTI_HAPTICS=y' out/.config
-          grep -qx '# CONFIG_XIAOMI_NEW_CAMERA_BLOBS is not set' out/.config
-          grep -qx '# CONFIG_XIAOMI_MIUI_Q_CAMERA_BLOBS is not set' out/.config
+          make -C kernel O=out ARCH=arm64 whyred_defconfig
+          grep -qx 'CONFIG_INPUT_QTI_HAPTICS=y' kernel/out/.config
+          grep -qx '# CONFIG_XIAOMI_NEW_CAMERA_BLOBS is not set' kernel/out/.config
+          grep -qx '# CONFIG_XIAOMI_MIUI_Q_CAMERA_BLOBS is not set' kernel/out/.config
 
       - name: Build Image.gz-dtb
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
-          make -j"$(nproc --all)" O=out \
+          make -j"$(nproc --all)" -C kernel O=out \
             ARCH=arm64 \
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
@@ -53,15 +51,15 @@ jobs:
 
       - name: Verify output
         run: |
-          ls -lh out/arch/arm64/boot/Image.gz-dtb
-          find out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -exec ls -lh {} \;
-          test -n "$(find out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
+          ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
+          find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -exec ls -lh {} \;
+          test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
 
       - name: Upload Image.gz-dtb
         uses: actions/upload-artifact@v4
         with:
           name: whyred-oldcam-qti-Image.gz-dtb
-          path: out/arch/arm64/boot/Image.gz-dtb
+          path: kernel/out/arch/arm64/boot/Image.gz-dtb
           if-no-files-found: error
 
       - name: Package AnyKernel3 zip
@@ -101,7 +99,7 @@ jobs:
           write_boot;
           ## end boot install
           AK3
-          cp out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
           cd anykernel
           zip -r9 ../whyred-oldcam-qti-AnyKernel3.zip . \
             -x '.git/*' '.github/*' 'README.md'
