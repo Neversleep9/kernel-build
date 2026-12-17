@@ -133,7 +133,7 @@ jobs:
         run: |
           rm -f kernel/localversion*
           kernel/scripts/config --file kernel/out/.config \
-            --set-str LOCALVERSION "-Soda_kernel-v2-QTI-Oldcam" \
+            --set-str LOCALVERSION "-Sodasusu_v3-Oldcam+Qti" \
             -d LOCALVERSION_AUTO
           kernel/scripts/config --file kernel/out/.config \
             -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
@@ -179,7 +179,7 @@ jobs:
           ### AnyKernel setup
           # global properties
           properties() { '
-          kernel.string=Soda_kernel v2 (QTI + Oldcam)
+          kernel.string=Sodasusu_v3 - Oldcam+Qti
           do.devicecheck=1
           do.modules=0
           do.systemless=1
