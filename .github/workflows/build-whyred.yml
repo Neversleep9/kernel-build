@@ -1,4 +1,4 @@
- name: Build whyred (oldcam + QTI haptic)
+name: Build whyred (oldcam + QTI haptic)
 
 on:
   workflow_dispatch:
