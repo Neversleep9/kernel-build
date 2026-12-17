@@ -88,6 +88,27 @@ jobs:
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
 
+      - name: Patch charging versi CN
+        working-directory: kernel
+        run: |
+          cat > /tmp/cn.py <<'PY'
+          import re
+          f = 'drivers/power/supply/qcom/smb1351-charger.c'
+          s = open(f).read()
+
+          def sub(pat, new):
+              global s
+              s, n = re.subn(pat, new, s)
+              assert n == 1, ('pola tidak cocok', pat, n)
+
+          sub(r'bool is_global_version;', 'bool is_global_version;\nbool is_cn_version;')
+          sub(r'(\n\s*)(is_global_version = !strcmp\(s, "Global"\);)', r'\1\2\1is_cn_version = !strcmp(s, "CN");')
+          sub(r'if \(is_global_version\b', 'if ((is_global_version || is_cn_version)')
+          open(f, 'w').write(s)
+          PY
+          python3 /tmp/cn.py || { grep -rn is_global_version drivers/power/supply; exit 1; }
+          git diff drivers/power/supply/qcom/smb1351-charger.c
+
       - name: Configure whyred_defconfig
         run: |
           make -C kernel O=out ARCH=arm64 CC=clang-13 whyred_defconfig
@@ -185,4 +206,3 @@ jobs:
           name: whyred-oldcam-qti-AnyKernel3
           path: whyred-oldcam-qti-AnyKernel3.zip
           if-no-files-found: error
-
