@@ -88,16 +88,29 @@ jobs:
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
 
-      - name: Cek kode charging
+      - name: Patch charging versi CN
         working-directory: kernel
         run: |
-          echo "=== fg profile ==="
-          sed -n '1083,1180p' drivers/power/supply/qcom/qpnp-fg-gen3.c
-          echo "=== pemakai hwc_check ==="
-          grep -rn 'hwc_check_' drivers --include=*.c | grep -v 'qpnp-fg-gen3.c:10[67]' || true
-          echo "=== smb1351 parallel probe ==="
-          sed -n '3187,3212p' drivers/power/supply/qcom/smb1351-charger.c
-          exit 1
+          cat > /tmp/cn.py <<'PY'
+          import re
+
+          def sub(f, pat, new):
+              s = open(f).read()
+              s, n = re.subn(pat, new, s)
+              assert n == 1, ('pola tidak cocok', f, pat, n)
+              open(f, 'w').write(s)
+
+          d = 'drivers/power/supply/qcom/'
+          fg = d + 'qpnp-fg-gen3.c'
+          sm = d + 'smb1351-charger.c'
+          sub(fg, r'int hwc_check_global;', 'int hwc_check_global;\nint hwc_check_cn;')
+          sub(fg, r'(static int __init hwc_setup\(char \*s\)\n\{\n)', r'\1\thwc_check_cn = !strcmp(s, "CN");\n')
+          sub(sm, r'extern int hwc_check_global;', 'extern int hwc_check_global;\nextern int hwc_check_cn;')
+          sub(sm, r'if \(hwc_check_global\) \{', 'if (hwc_check_global || hwc_check_cn) {')
+          sub(sm, r'Global hasn\'t smb1350 ragulator', 'Global/CN: smb1351 parallel dimatikan')
+          PY
+          python3 /tmp/cn.py
+          git diff drivers/power/supply/qcom/qpnp-fg-gen3.c drivers/power/supply/qcom/smb1351-charger.c
 
       - name: Configure whyred_defconfig
         run: |
