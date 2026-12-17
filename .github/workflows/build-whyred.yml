@@ -88,6 +88,16 @@ jobs:
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
 
+      - name: Pasang NoMount
+        working-directory: kernel
+        run: |
+          git clone --depth=1 -b v2.3.1 https://github.com/maxsteeel/nomount /tmp/nomount
+          test "$(git -C /tmp/nomount rev-parse HEAD)" = "dcd77d03e9912f397a586d7da81694d1628f170e"
+          mkdir -p fs/nomount
+          cp /tmp/nomount/kernel/src/* fs/nomount/
+          printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+          echo 'source "fs/nomount/Kconfig"' >> fs/Kconfig
+
       - name: Patch charging versi CN
         working-directory: kernel
         run: |
@@ -130,6 +140,7 @@ jobs:
             -e KSU_MULTI_MANAGER_SUPPORT -e KALLSYMS_ALL
           make -C kernel O=out ARCH=arm64 CC=clang-13 olddefconfig
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
+          grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
 
       - name: Build Image.gz-dtb
         run: |
