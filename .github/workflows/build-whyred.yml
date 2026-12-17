@@ -1,4 +1,4 @@
-name: Build whyred (oldcam + QTI haptic)
+ name: Build whyred (oldcam + QTI haptic)
 
 on:
   workflow_dispatch:
@@ -26,194 +26,67 @@ jobs:
             python3 python-is-python3 zip unzip ccache \
             clang-13
 
-      - name: Pasang ReSukiSU
+      - name: Patch SUSFS (port 4.4)
+        working-directory: kernel
+        run: |
+          git init -q /tmp/nongki
+          git -C /tmp/nongki fetch -q --depth=1 https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd 9cf4a5cf8598f4ed0cb4ecf3513702eaf0d32a4b
+          git -C /tmp/nongki checkout -q FETCH_HEAD
+          # 3 bagian memang gagal di source ini, diperbaiki di bawah
+          patch -p1 < /tmp/nongki/Patches/Patch/susfs_patch_to_4.4.patch || true
+          test "$(find . -name '*.rej' | wc -l)" -eq 3
+          cat > /tmp/fix.py <<'PY'
+          def sub(f, old, new):
+              s = open(f).read()
+              assert s.count(old) == 1, (f, old, s.count(old))
+              open(f, 'w').write(s.replace(old, new))
+          
+          # 1. inotify fdinfo: this tree prints inotify_mark_user_mask and ignored_mask:0
+          rej = open('fs/notify/fdinfo.c.rej').read()
+          start = rej.index('+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT')
+          block = '\n'.join(l[1:] for l in rej[start:].split('\n') if l.startswith('+')) + '\n'
+          block = block.replace('ignored_mask:%x ",', 'ignored_mask:0 ",').replace('mask, mark->ignored_mask);', 'inotify_mark_user_mask(mark));')
+          sub('fs/notify/fdinfo.c', '\tif (inode) {\n\t\tseq_printf(m, "inotify wd:', '\tif (inode) {\n' + block + '\t\tseq_printf(m, "inotify wd:')
+          
+          # 2. proc/base.c include
+          sub('fs/proc/base.c', '#include <linux/posix-timers.h>\n', '#include <linux/posix-timers.h>\n#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n#include <linux/susfs_def.h>\n#endif\n')
+          
+          # 3. cmdline.c: this tree already prints a patched command line
+          sub('fs/proc/cmdline.c', 'static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n', '''#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
+          extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+          #endif
+          
+          static int cmdline_proc_show(struct seq_file *m, void *v)
+          {
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          \tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+          \t\tsusfs_spoof_cmdline_or_bootconfig(m);
+          \t\tseq_putc(m, '\\n');
+          \t\treturn 0;
+          \t}
+          #endif
+          ''')
+          PY
+          python3 /tmp/fix.py
+          find . \( -name '*.rej' -o -name '*.orig' \) -delete
+
+      - name: Pasang BakaSU
         working-directory: kernel
         run: |
           curl -fLSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/963810b7a14406599ced98b8d64107921b01a951/kernel/setup.sh" -o /tmp/ksu-setup.sh
           sh /tmp/ksu-setup.sh 963810b7a14406599ced98b8d64107921b01a951
           test "$(git -C KernelSU rev-parse HEAD)" = "963810b7a14406599ced98b8d64107921b01a951"
 
-      - name: Pasang manual hook
+      - name: Pasang hook SUSFS
         working-directory: kernel
         run: |
-          cat > /tmp/ksu-hooks.patch <<'PATCH'
-          diff --git a/fs/exec.c b/fs/exec.c
-          index aa80024e..8c93a39c 100644
-          --- a/fs/exec.c
-          +++ b/fs/exec.c
-          @@ -1546,6 +1546,14 @@ static int exec_binprm(struct linux_binprm *bprm)
-           /*
-            * sys_execve() executes a new program.
-            */
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
-          +			       void *argv, void *envp, int *flags);
-          +extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,
-          +				    void *argv, void *envp, int *flags,
-          +				    int *retval);
-          +#endif
-          +
-           static int do_execveat_common(int fd, struct filename *filename,
-           			      struct user_arg_ptr argv,
-           			      struct user_arg_ptr envp,
-          @@ -1560,6 +1568,10 @@ static int do_execveat_common(int fd, struct filename *filename,
-           	if (IS_ERR(filename))
-           		return PTR_ERR(filename);
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
-          +#endif
-          +
-           	/*
-           	 * We move the actual failure in case of RLIMIT_NPROC excess from
-           	 * set*uid() to execve() because too many poorly written programs
-          @@ -1687,6 +1699,9 @@ static int do_execveat_common(int fd, struct filename *filename,
-           	task_numa_free(current, false);
-           	free_bprm(bprm);
-           	kfree(pathbuf);
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);
-          +#endif
-           	putname(filename);
-           	if (displaced)
-           		put_files_struct(displaced);
-          @@ -1710,6 +1725,9 @@ out_files:
-           	if (displaced)
-           		reset_files_struct(displaced);
-           out_ret:
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);
-          +#endif
-           	putname(filename);
-           	return retval;
-           }
-          diff --git a/fs/open.c b/fs/open.c
-          index ab4fb06f..aea74582 100644
-          --- a/fs/open.c
-          +++ b/fs/open.c
-          @@ -343,6 +343,10 @@ SYSCALL_DEFINE4(fallocate, int, fd, int, mode, loff_t, offset, loff_t, len)
-            * We do this by temporarily clearing all FS-related capabilities and
-            * switching the fsuid/fsgid around to the real ones.
-            */
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
-          +				int *mode, int *flags);
-          +#endif
-           SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
-           {
-           	const struct cred *old_cred;
-          @@ -353,6 +357,10 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
-           	int res;
-           	unsigned int lookup_flags = LOOKUP_FOLLOW;
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
-          +
-          +#endif
-           	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
-           		return -EINVAL;
-           
-          diff --git a/fs/stat.c b/fs/stat.c
-          index 004dd77c..274db58c 100644
-          --- a/fs/stat.c
-          +++ b/fs/stat.c
-          @@ -288,12 +288,18 @@ SYSCALL_DEFINE2(newlstat, const char __user *, filename,
-           }
-           
-           #if !defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_SYS_NEWFSTATAT)
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
-          +#endif
-           SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,
-           		struct stat __user *, statbuf, int, flag)
-           {
-           	struct kstat stat;
-           	int error;
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_stat(&dfd, &filename, &flag);
-          +#endif
-           	error = vfs_fstatat(dfd, filename, &stat, flag);
-           	if (error)
-           		return error;
-          @@ -301,6 +307,9 @@ SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,
-           }
-           #endif
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
-          +#endif
-           SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)
-           {
-           	struct kstat stat;
-          @@ -309,6 +318,9 @@ SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)
-           	if (!error)
-           		error = cp_new_stat(&stat, statbuf);
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_newfstat_ret(&fd, &statbuf);
-          +#endif
-           	return error;
-           }
-           
-          @@ -419,6 +431,9 @@ SYSCALL_DEFINE2(lstat64, const char __user *, filename,
-           	return error;
-           }
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
-          +#endif
-           SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)
-           {
-           	struct kstat stat;
-          @@ -427,6 +442,9 @@ SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)
-           	if (!error)
-           		error = cp_new_stat64(&stat, statbuf);
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_fstat64_ret(&fd, &statbuf);
-          +#endif
-           	return error;
-           }
-           
-          @@ -436,6 +454,9 @@ SYSCALL_DEFINE4(fstatat64, int, dfd, const char __user *, filename,
-           	struct kstat stat;
-           	int error;
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_stat(&dfd, &filename, &flag);
-          +#endif
-           	error = vfs_fstatat(dfd, filename, &stat, flag);
-           	if (error)
-           		return error;
-          diff --git a/kernel/reboot.c b/kernel/reboot.c
-          index 2946ed1d..900e9b05 100644
-          --- a/kernel/reboot.c
-          +++ b/kernel/reboot.c
-          @@ -277,6 +277,10 @@ static DEFINE_MUTEX(reboot_mutex);
-            *
-            * reboot doesn't sync: do that yourself before calling this.
-            */
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,
-          +				 void __user **arg);
-          +#endif
-           SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
-           		void __user *, arg)
-           {
-          @@ -284,6 +288,10 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
-           	char buffer[256];
-           	int ret = 0;
-           
-          +#ifdef CONFIG_KSU_MANUAL_HOOK
-          +	ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
-          +
-          +#endif
-           	/* We only trust the superuser with rebooting the system. */
-           	if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))
-           		return -EPERM;
-          PATCH
-          git apply --verbose /tmp/ksu-hooks.patch
+          bash /tmp/nongki/Patches/susfs_inline_hook_patches.sh
+          grep -q ksu_handle_execveat fs/exec.c
+          grep -q ksu_handle_faccessat fs/open.c
+          grep -q ksu_handle_stat fs/stat.c
+          grep -q ksu_handle_sys_reboot kernel/reboot.c
+          grep -q ksu_handle_setresuid kernel/sys.c
 
       - name: Configure whyred_defconfig
         run: |
@@ -226,13 +99,13 @@ jobs:
         run: |
           rm -f kernel/localversion*
           kernel/scripts/config --file kernel/out/.config \
-            --set-str LOCALVERSION "-Soda_kernel-v1-QTI-Oldcam" \
+            --set-str LOCALVERSION "-Soda_kernel-v2-QTI-Oldcam" \
             -d LOCALVERSION_AUTO
           kernel/scripts/config --file kernel/out/.config \
-            -e KSU -d KSU_TRACEPOINT_HOOK -e KSU_MANUAL_HOOK \
+            -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
             -e KSU_MULTI_MANAGER_SUPPORT -e KALLSYMS_ALL
           make -C kernel O=out ARCH=arm64 CC=clang-13 olddefconfig
-          grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' kernel/out/.config
+          grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
 
       - name: Build Image.gz-dtb
         run: |
@@ -250,6 +123,69 @@ jobs:
       - name: Verify output
         run: |
           cat kernel/out/include/config/kernel.release
+          ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
+          find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -exec ls -lh {} \;
+          test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
+
+      - name: Upload Image.gz-dtb
+        uses: actions/upload-artifact@v4
+        with:
+          name: whyred-oldcam-qti-Image.gz-dtb
+          path: kernel/out/arch/arm64/boot/Image.gz-dtb
+          if-no-files-found: error
+
+      - name: Package AnyKernel3 zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
+          cat > anykernel/anykernel.sh <<'AK3'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          # global properties
+          properties() { '
+          kernel.string=Soda_kernel v2 (QTI + Oldcam)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=whyred
+          device.name2=whyred_global
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          # boot shell variables
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh;
+
+          # boot install
+          dump_boot;
+          write_boot;
+          ## end boot install
+          AK3
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
+          cd anykernel
+          zip -r9 ../whyred-oldcam-qti-AnyKernel3.zip . \
+            -x '.git/*' '.github/*' 'README.md'
+          cd ..
+          ls -lh whyred-oldcam-qti-AnyKernel3.zip
+          unzip -l whyred-oldcam-qti-AnyKernel3.zip | grep -E 'anykernel.sh|Image.gz-dtb|META-INF'
+
+      - name: Upload AnyKernel3 zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: whyred-oldcam-qti-AnyKernel3
+          path: whyred-oldcam-qti-AnyKernel3.zip
+          if-no-files-found: error
+       cat kernel/out/include/config/kernel.release
           ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
           find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -exec ls -lh {} \;
           test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
