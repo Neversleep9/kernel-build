@@ -91,13 +91,12 @@ jobs:
       - name: Cek kode charging
         working-directory: kernel
         run: |
-          f=drivers/power/supply/qcom/qpnp-fg-gen3.c
-          echo "=== fungsi hwc ==="
-          sed -n '1045,1085p' $f
-          echo "=== pemakaian hasil hwc ==="
-          grep -nE 'is_[a-z]+_?(version|hwc)|hwc|india|global|china|_cn\b|profile_name|batt.*profile' $f | head -60 || true
-          echo "=== config charger whyred ==="
-          grep -rnE 'SMB1351|QPNP_SMB2|QPNP_FG|MACH_XIAOMI_WHYRED' arch/arm64/configs | grep -i whyred || true
+          echo "=== fg profile ==="
+          sed -n '1083,1180p' drivers/power/supply/qcom/qpnp-fg-gen3.c
+          echo "=== pemakai hwc_check ==="
+          grep -rn 'hwc_check_' drivers --include=*.c | grep -v 'qpnp-fg-gen3.c:10[67]' || true
+          echo "=== smb1351 parallel probe ==="
+          sed -n '3187,3212p' drivers/power/supply/qcom/smb1351-charger.c
           exit 1
 
       - name: Configure whyred_defconfig
