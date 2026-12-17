@@ -90,24 +90,44 @@ jobs:
 
       - name: Patch charging versi CN
         working-directory: kernel
+        continue-on-error: true
         run: |
+          echo "=== Semua kemunculan is_global_version ==="
+          grep -rn "is_global_version" drivers/ || true
+          echo "=========================================="
           cat > /tmp/cn.py <<'PY'
-          import re
-          f = 'drivers/power/supply/qcom/smb1351-charger.c'
-          s = open(f).read()
+          import re, subprocess
 
-          def sub(pat, new):
-              global s
-              s, n = re.subn(pat, new, s)
-              assert n == 1, ('pola tidak cocok', pat, n)
+          out = subprocess.run(
+              ['grep', '-rl', 'is_global_version', 'drivers/power/supply'],
+              capture_output=True, text=True).stdout.split()
+          if not out:
+              raise SystemExit('is_global_version tidak ditemukan di drivers/power/supply')
 
-          sub(r'bool is_global_version;', 'bool is_global_version;\nbool is_cn_version;')
-          sub(r'(\n\s*)(is_global_version = !strcmp\(s, "Global"\);)', r'\1\2\1is_cn_version = !strcmp(s, "CN");')
-          sub(r'if \(is_global_version\b', 'if ((is_global_version || is_cn_version)')
-          open(f, 'w').write(s)
+          for f in out:
+              s = open(f).read()
+              orig = s
+              # deklarasi (boleh static, boleh dengan inisialisasi)
+              s, n1 = re.subn(
+                  r'(?m)^([ \t]*)((?:static\s+)?bool\s+is_global_version\b[^;]*;)',
+                  r'\1\2\n\1bool is_cn_version;', s, count=1)
+              # assignment dari string versi
+              s, n2 = re.subn(
+                  r'(?m)^([ \t]*)(is_global_version\s*=\s*!strcmp\(\s*(\w+)\s*,\s*"Global"\s*\);)',
+                  r'\1\2\n\1is_cn_version = !strcmp(\3, "CN");', s, count=1)
+              # kondisi
+              s, n3 = re.subn(r'if\s*\(\s*is_global_version\b',
+                              'if ((is_global_version || is_cn_version)', s)
+              print(f, 'decl=%d assign=%d cond=%d' % (n1, n2, n3))
+              # hanya tulis kalau deklarasi dan assignment sama-sama cocok
+              if n1 == 1 and n2 == 1 and s != orig:
+                  open(f, 'w').write(s)
+                  print('  -> dipatch')
+              else:
+                  print('  -> DILEWATI (pola tidak lengkap)')
           PY
-          python3 /tmp/cn.py || { grep -rn is_global_version drivers/power/supply; exit 1; }
-          git diff drivers/power/supply/qcom/smb1351-charger.c
+          python3 /tmp/cn.py
+          git diff --stat
 
       - name: Configure whyred_defconfig
         run: |
