@@ -1,4 +1,4 @@
-name: Build whyred NoMount + clang18 (eksperimen)
+name: Build whyred San-Soda Oldcam-Qti (NoMount v2 + clang18)
 
 on:
   workflow_dispatch:
@@ -41,23 +41,23 @@ jobs:
               s = open(f).read()
               assert s.count(old) == 1, (f, old, s.count(old))
               open(f, 'w').write(s.replace(old, new))
-          
+
           # 1. inotify fdinfo: this tree prints inotify_mark_user_mask and ignored_mask:0
           rej = open('fs/notify/fdinfo.c.rej').read()
           start = rej.index('+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT')
           block = '\n'.join(l[1:] for l in rej[start:].split('\n') if l.startswith('+')) + '\n'
           block = block.replace('ignored_mask:%x ",', 'ignored_mask:0 ",').replace('mask, mark->ignored_mask);', 'inotify_mark_user_mask(mark));')
           sub('fs/notify/fdinfo.c', '\tif (inode) {\n\t\tseq_printf(m, "inotify wd:', '\tif (inode) {\n' + block + '\t\tseq_printf(m, "inotify wd:')
-          
+
           # 2. proc/base.c include
           sub('fs/proc/base.c', '#include <linux/posix-timers.h>\n', '#include <linux/posix-timers.h>\n#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n#include <linux/susfs_def.h>\n#endif\n')
-          
+
           # 3. cmdline.c: this tree already prints a patched command line
           sub('fs/proc/cmdline.c', 'static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n', '''#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
           extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
           extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
           #endif
-          
+
           static int cmdline_proc_show(struct seq_file *m, void *v)
           {
           #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
@@ -89,73 +89,32 @@ jobs:
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
 
-      - name: Pasang NoMount v1.1.1 (port 4.4)
+      - name: Pasang NoMount v2 (built-in)
         working-directory: kernel
+        env:
+          NM_TAG: v2.3.1
         run: |
-          git clone --depth=1 -b v1.1.1 https://github.com/maxsteeel/nomount /tmp/nomount
-          test "$(git -C /tmp/nomount rev-parse HEAD)" = "ec13c264c55c6c3ef7841a5961386ccb5917c1e1"
-          # 1 bagian readdir.c memang gagal di 4.4, diperbaiki di bawah
-          patch -p1 < /tmp/nomount/kernel/patches/nomount_4.9_kernel_integration.patch || true
-          test "$(find . -name '*.rej' | wc -l)" -eq 1
-          test -f fs/readdir.c.rej
-          cp /tmp/nomount/kernel/src/nomount.[ch] fs/
-          cat > /tmp/nm44.py <<'PY'
-          def edit(f, old, new, count=1):
-              s = open(f).read()
-              assert s.count(old) == count, (f, old, s.count(old))
-              open(f, 'w').write(s.replace(old, new))
-
-          # readdir.c: 4.4 belum punya iterate_shared
-          call = '\t\tres = file->f_op->iterate(file, ctx);\n\t\tfile->f_pos = ctx->pos;'
-          edit('fs/readdir.c', call, '#ifdef CONFIG_NOMOUNT\n\t\tres = nomount_handle_iterate_dir(file, ctx);\n#else\n\t\tres = file->f_op->iterate(file, ctx);\n#endif\n\t\tfile->f_pos = ctx->pos;')
-
-          f = 'fs/nomount.c'
-          s = open(f).read()
-          s = s.replace('full_name_hash(NULL, ', 'full_name_hash(')
-          s = s.replace('in_compat_syscall()', 'is_compat_task()')
-          s = s.replace('#include', '#include <linux/compat.h>\n#include', 1)
-          open(f, 'w').write(s)
-
-          old = """        if (file->f_op->iterate_shared)
-                      return file->f_op->iterate_shared(file, ctx);
-          #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-                  else if (file->f_op->iterate)
-                      return file->f_op->iterate(file, ctx);
-          #endif
-                  return -ENOTDIR;"""
-          new = """        if (file->f_op->iterate)
-                      return file->f_op->iterate(file, ctx);
-                  return -ENOTDIR;"""
-          edit(f, old, new)
-          old = """        if (file->f_op->iterate_shared)
-                      res = file->f_op->iterate_shared(file, ctx);
-          #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-                  else if (file->f_op->iterate)
-                      return file->f_op->iterate(file, ctx);
-          #endif
-                  else
-                      return -ENOTDIR;"""
-          new = """        if (file->f_op->iterate)
-                      res = file->f_op->iterate(file, ctx);
-                  else
-                      return -ENOTDIR;"""
-          edit(f, old, new)
-          PY
-          python3 /tmp/nm44.py
-          find . \( -name '*.rej' -o -name '*.orig' \) -delete
+          git clone -q --depth=1 -b "$NM_TAG" https://github.com/maxsteeel/nomount /tmp/nomount
+          git -C /tmp/nomount rev-parse HEAD
+          # Setelah run pertama, salin hash di atas ke sini lalu aktifkan baris ini:
+          # test "$(git -C /tmp/nomount rev-parse HEAD)" = "ISI_HASH_DI_SINI"
+          mkdir -p fs/nomount
+          cp -f /tmp/nomount/kernel/src/* fs/nomount/
+          test -f fs/nomount/Kconfig
+          test -f fs/nomount/Makefile
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig || echo 'source "fs/nomount/Kconfig"' >> fs/Kconfig
+          grep -q 'CONFIG_NOMOUNT' fs/Makefile || echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> fs/Makefile
 
       - name: Patch charging versi CN
         working-directory: kernel
         run: |
           cat > /tmp/cn.py <<'PY'
           import re
-
           def sub(f, pat, new):
               s = open(f).read()
               s, n = re.subn(pat, new, s)
               assert n == 1, ('pola tidak cocok', f, pat, n)
               open(f, 'w').write(s)
-
           d = 'drivers/power/supply/qcom/'
           fg = d + 'qpnp-fg-gen3.c'
           sm = d + 'smb1351-charger.c'
@@ -175,18 +134,30 @@ jobs:
           grep -qx '# CONFIG_XIAOMI_NEW_CAMERA_BLOBS is not set' kernel/out/.config
           grep -qx '# CONFIG_XIAOMI_MIUI_Q_CAMERA_BLOBS is not set' kernel/out/.config
 
-      - name: Ganti nama kernel
+      - name: Ganti nama kernel dan tuning hemat daya
         run: |
           rm -f kernel/localversion*
           kernel/scripts/config --file kernel/out/.config \
-            --set-str LOCALVERSION "-Sodasusu_v3-Oldcam+Qti" \
+            --set-str LOCALVERSION "-San-Soda_Oldcam-Qti" \
             -d LOCALVERSION_AUTO
+          # KernelSU + SUSFS + NoMount v2
           kernel/scripts/config --file kernel/out/.config \
             -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
-            -e KSU_MULTI_MANAGER_SUPPORT -e KALLSYMS_ALL
+            -e KSU_MULTI_MANAGER_SUPPORT \
+            -e KEYS -e NOMOUNT
+          # Tuning hemat baterai, tidak panas, RAM lebih rendah
+          kernel/scripts/config --file kernel/out/.config \
+            -d KALLSYMS_ALL \
+            -d SCHED_DEBUG -d SCHEDSTATS -d SYSRQ_SCHED_DEBUG \
+            -d CPU_FREQ_SWITCH_PROFILER -d MMC_PERF_PROFILING \
+            -d HZ_300 -e HZ_250 \
+            -e ZRAM_LZ4_COMPRESS \
+            --set-val DEVFREQ_WAKE_BOOST_DURATION_MS 300
           make -C kernel O=out ARCH=arm64 CC=clang-18 olddefconfig
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
           grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
+          # Info opsi tuning mana yang benar-benar menempel (tidak menggagalkan build)
+          grep -E 'ZRAM_LZ4|CONFIG_HZ=|KALLSYMS_ALL|SCHED_DEBUG|SCHEDSTATS|WAKE_BOOST|CONFIG_KEYS' kernel/out/.config || true
 
       - name: Build Image.gz-dtb
         run: |
@@ -211,21 +182,35 @@ jobs:
       - name: Upload Image.gz-dtb
         uses: actions/upload-artifact@v4
         with:
-          name: whyred-nomount-clang18-Image.gz-dtb
+          name: San-Soda-Oldcam-Qti-Image.gz-dtb
           path: kernel/out/arch/arm64/boot/Image.gz-dtb
           if-no-files-found: error
 
       - name: Package AnyKernel3 zip
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
+          # Script ZRAM 1.5 GB (ukuran bisa diganti lewat /data/adb/zram_size)
+          cat > anykernel/zram15.sh <<'ZR'
+          #!/system/bin/sh
+          while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done
+          sleep 10
+          SZ=$(cat /data/adb/zram_size 2>/dev/null)
+          [ -z "$SZ" ] && SZ=1610612736
+          swapoff /dev/block/zram0 2>/dev/null
+          echo 1 > /sys/block/zram0/reset
+          grep -q lz4 /sys/block/zram0/comp_algorithm && echo lz4 > /sys/block/zram0/comp_algorithm
+          echo $SZ > /sys/block/zram0/disksize
+          mkswap /dev/block/zram0
+          swapon /dev/block/zram0
+          echo 70 > /proc/sys/vm/swappiness
+          ZR
           cat > anykernel/anykernel.sh <<'AK3'
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
-
           ### AnyKernel setup
           # global properties
           properties() { '
-          kernel.string=Sodasusu_v3 - Oldcam+Qti
+          kernel.string=San-Soda Oldcam-Qti
           do.devicecheck=1
           do.modules=0
           do.systemless=1
@@ -237,32 +222,36 @@ jobs:
           supported.patchlevels=
           supported.vendorpatchlevels=
           '; } # end properties
-
           # boot shell variables
           BLOCK=/dev/block/bootdevice/by-name/boot;
           IS_SLOT_DEVICE=0;
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
-
           # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
           . tools/ak3-core.sh;
-
           # boot install
           dump_boot;
           write_boot;
           ## end boot install
+          # pasang script ZRAM 1.5 GB (hanya jika /data bisa dibaca di recovery)
+          mount /data 2>/dev/null
+          if [ -d /data/adb ]; then
+            mkdir -p /data/adb/service.d
+            cp -f $home/zram15.sh /data/adb/service.d/zram15.sh
+            chmod 755 /data/adb/service.d/zram15.sh
+          fi
           AK3
           cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
           cd anykernel
-          zip -r9 ../whyred-oldcam-qti-AnyKernel3.zip . \
+          zip -r9 ../San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip . \
             -x '.git/*' '.github/*' 'README.md'
           cd ..
-          ls -lh whyred-oldcam-qti-AnyKernel3.zip
-          unzip -l whyred-oldcam-qti-AnyKernel3.zip | grep -E 'anykernel.sh|Image.gz-dtb|META-INF'
+          ls -lh San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip
+          unzip -l San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip | grep -E 'anykernel.sh|Image.gz-dtb|META-INF|zram15.sh'
 
       - name: Upload AnyKernel3 zip
         uses: actions/upload-artifact@v4
         with:
-          name: whyred-nomount-clang18-AnyKernel3
-          path: whyred-oldcam-qti-AnyKernel3.zip
+          name: San-Soda-Oldcam-Qti-AnyKernel3
+          path: San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip
           if-no-files-found: error
