@@ -161,6 +161,7 @@ jobs:
 
       - name: Build Image.gz-dtb
         run: |
+          set -o pipefail
           export ARCH=arm64
           export SUBARCH=arm64
           make -j"$(nproc --all)" -C kernel O=out \
@@ -170,7 +171,13 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             LOCALVERSION= \
-            Image.gz-dtb
+            Image.gz-dtb 2>&1 | tee /tmp/build.log || {
+              echo "=== ERROR PERTAMA ==="
+              grep -n -B2 -A8 -m3 'error:' /tmp/build.log
+              echo "=== RINGKASAN ==="
+              grep -E 'error:|Error [0-9]' /tmp/build.log | head -20
+              exit 1
+            }
 
       - name: Verify output
         run: |
