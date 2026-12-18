@@ -1,4 +1,4 @@
-name: Build whyred San-Soda Oldcam-Qti (NoMount v1.1.1 + clang18)
+name: Build whyred San-Soda Oldcam-Qti (NoMount + clang18)
 
 on:
   workflow_dispatch:
@@ -170,34 +170,21 @@ jobs:
           grep -qx '# CONFIG_XIAOMI_NEW_CAMERA_BLOBS is not set' kernel/out/.config
           grep -qx '# CONFIG_XIAOMI_MIUI_Q_CAMERA_BLOBS is not set' kernel/out/.config
 
-      - name: Ganti nama kernel dan tuning hemat daya
+      - name: Ganti nama kernel
         run: |
           rm -f kernel/localversion*
           kernel/scripts/config --file kernel/out/.config \
             --set-str LOCALVERSION "-San-Soda_Oldcam-Qti" \
             -d LOCALVERSION_AUTO
-          # KernelSU + SUSFS + NoMount v1.1.1
           kernel/scripts/config --file kernel/out/.config \
             -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
-            -e KSU_MULTI_MANAGER_SUPPORT \
-            -e NOMOUNT
-          # Tuning hemat baterai, tidak panas, RAM lebih rendah
-          kernel/scripts/config --file kernel/out/.config \
-            -d KALLSYMS_ALL \
-            -d SCHED_DEBUG -d SCHEDSTATS -d SYSRQ_SCHED_DEBUG \
-            -d CPU_FREQ_SWITCH_PROFILER -d MMC_PERF_PROFILING \
-            -d HZ_300 -e HZ_250 \
-            -e ZRAM_LZ4_COMPRESS \
-            --set-val DEVFREQ_WAKE_BOOST_DURATION_MS 300
+            -e KSU_MULTI_MANAGER_SUPPORT -e KALLSYMS_ALL
           make -C kernel O=out ARCH=arm64 CC=clang-18 olddefconfig
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
           grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
-          # Info opsi tuning mana yang benar-benar menempel (tidak menggagalkan build)
-          grep -E 'ZRAM_LZ4|CONFIG_HZ=|KALLSYMS_ALL|SCHED_DEBUG|SCHEDSTATS|WAKE_BOOST' kernel/out/.config || true
 
       - name: Build Image.gz-dtb
         run: |
-          set -o pipefail
           export ARCH=arm64
           export SUBARCH=arm64
           make -j"$(nproc --all)" -C kernel O=out \
@@ -207,13 +194,7 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             LOCALVERSION= \
-            Image.gz-dtb 2>&1 | tee /tmp/build.log || {
-              echo "=== ERROR PERTAMA ==="
-              grep -n -B2 -A8 -m3 'error:' /tmp/build.log
-              echo "=== RINGKASAN ==="
-              grep -E 'error:|Error [0-9]' /tmp/build.log | head -20
-              exit 1
-            }
+            Image.gz-dtb
 
       - name: Verify output
         run: |
@@ -232,21 +213,6 @@ jobs:
       - name: Package AnyKernel3 zip
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
-          # Script ZRAM 1.5 GB (ukuran bisa diganti lewat /data/adb/zram_size)
-          cat > anykernel/zram15.sh <<'ZR'
-          #!/system/bin/sh
-          while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done
-          sleep 10
-          SZ=$(cat /data/adb/zram_size 2>/dev/null)
-          [ -z "$SZ" ] && SZ=1610612736
-          swapoff /dev/block/zram0 2>/dev/null
-          echo 1 > /sys/block/zram0/reset
-          grep -q lz4 /sys/block/zram0/comp_algorithm && echo lz4 > /sys/block/zram0/comp_algorithm
-          echo $SZ > /sys/block/zram0/disksize
-          mkswap /dev/block/zram0
-          swapon /dev/block/zram0
-          echo 70 > /proc/sys/vm/swappiness
-          ZR
           cat > anykernel/anykernel.sh <<'AK3'
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
@@ -276,13 +242,6 @@ jobs:
           dump_boot;
           write_boot;
           ## end boot install
-          # pasang script ZRAM 1.5 GB (hanya jika /data bisa dibaca di recovery)
-          mount /data 2>/dev/null
-          if [ -d /data/adb ]; then
-            mkdir -p /data/adb/service.d
-            cp -f $home/zram15.sh /data/adb/service.d/zram15.sh
-            chmod 755 /data/adb/service.d/zram15.sh
-          fi
           AK3
           cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
           cd anykernel
@@ -290,7 +249,7 @@ jobs:
             -x '.git/*' '.github/*' 'README.md'
           cd ..
           ls -lh San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip
-          unzip -l San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip | grep -E 'anykernel.sh|Image.gz-dtb|META-INF|zram15.sh'
+          unzip -l San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip | grep -E 'anykernel.sh|Image.gz-dtb|META-INF'
 
       - name: Upload AnyKernel3 zip
         uses: actions/upload-artifact@v4
