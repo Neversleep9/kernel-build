@@ -1,4 +1,4 @@
-name: Build whyred San-Soda Oldcam-Qti (NoMount v2 + clang18)
+name: Build whyred San-Soda Oldcam-Qti (NoMount v1.1.1 + clang18)
 
 on:
   workflow_dispatch:
@@ -89,21 +89,57 @@ jobs:
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
 
-      - name: Pasang NoMount v2 (built-in)
+      - name: Pasang NoMount v1.1.1 (port 4.4)
         working-directory: kernel
-        env:
-          NM_TAG: v2.3.1
         run: |
-          git clone -q --depth=1 -b "$NM_TAG" https://github.com/maxsteeel/nomount /tmp/nomount
-          git -C /tmp/nomount rev-parse HEAD
-          # Setelah run pertama, salin hash di atas ke sini lalu aktifkan baris ini:
-          # test "$(git -C /tmp/nomount rev-parse HEAD)" = "ISI_HASH_DI_SINI"
-          mkdir -p fs/nomount
-          cp -f /tmp/nomount/kernel/src/* fs/nomount/
-          test -f fs/nomount/Kconfig
-          test -f fs/nomount/Makefile
-          grep -q 'fs/nomount/Kconfig' fs/Kconfig || echo 'source "fs/nomount/Kconfig"' >> fs/Kconfig
-          grep -q 'CONFIG_NOMOUNT' fs/Makefile || echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> fs/Makefile
+          git clone --depth=1 -b v1.1.1 https://github.com/maxsteeel/nomount /tmp/nomount
+          test "$(git -C /tmp/nomount rev-parse HEAD)" = "ec13c264c55c6c3ef7841a5961386ccb5917c1e1"
+          # 1 bagian readdir.c memang gagal di 4.4, diperbaiki di bawah
+          patch -p1 < /tmp/nomount/kernel/patches/nomount_4.9_kernel_integration.patch || true
+          test "$(find . -name '*.rej' | wc -l)" -eq 1
+          test -f fs/readdir.c.rej
+          cp /tmp/nomount/kernel/src/nomount.[ch] fs/
+          cat > /tmp/nm44.py <<'PY'
+          def edit(f, old, new, count=1):
+              s = open(f).read()
+              assert s.count(old) == count, (f, old, s.count(old))
+              open(f, 'w').write(s.replace(old, new))
+          # readdir.c: 4.4 belum punya iterate_shared
+          call = '\t\tres = file->f_op->iterate(file, ctx);\n\t\tfile->f_pos = ctx->pos;'
+          edit('fs/readdir.c', call, '#ifdef CONFIG_NOMOUNT\n\t\tres = nomount_handle_iterate_dir(file, ctx);\n#else\n\t\tres = file->f_op->iterate(file, ctx);\n#endif\n\t\tfile->f_pos = ctx->pos;')
+          f = 'fs/nomount.c'
+          s = open(f).read()
+          s = s.replace('full_name_hash(NULL, ', 'full_name_hash(')
+          s = s.replace('in_compat_syscall()', 'is_compat_task()')
+          s = s.replace('#include', '#include <linux/compat.h>\n#include', 1)
+          open(f, 'w').write(s)
+          old = """        if (file->f_op->iterate_shared)
+                      return file->f_op->iterate_shared(file, ctx);
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+                  else if (file->f_op->iterate)
+                      return file->f_op->iterate(file, ctx);
+          #endif
+                  return -ENOTDIR;"""
+          new = """        if (file->f_op->iterate)
+                      return file->f_op->iterate(file, ctx);
+                  return -ENOTDIR;"""
+          edit(f, old, new)
+          old = """        if (file->f_op->iterate_shared)
+                      res = file->f_op->iterate_shared(file, ctx);
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+                  else if (file->f_op->iterate)
+                      return file->f_op->iterate(file, ctx);
+          #endif
+                  else
+                      return -ENOTDIR;"""
+          new = """        if (file->f_op->iterate)
+                      res = file->f_op->iterate(file, ctx);
+                  else
+                      return -ENOTDIR;"""
+          edit(f, old, new)
+          PY
+          python3 /tmp/nm44.py
+          find . \( -name '*.rej' -o -name '*.orig' \) -delete
 
       - name: Patch charging versi CN
         working-directory: kernel
@@ -140,11 +176,11 @@ jobs:
           kernel/scripts/config --file kernel/out/.config \
             --set-str LOCALVERSION "-San-Soda_Oldcam-Qti" \
             -d LOCALVERSION_AUTO
-          # KernelSU + SUSFS + NoMount v2
+          # KernelSU + SUSFS + NoMount v1.1.1
           kernel/scripts/config --file kernel/out/.config \
             -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
             -e KSU_MULTI_MANAGER_SUPPORT \
-            -e KEYS -e NOMOUNT
+            -e NOMOUNT
           # Tuning hemat baterai, tidak panas, RAM lebih rendah
           kernel/scripts/config --file kernel/out/.config \
             -d KALLSYMS_ALL \
@@ -157,7 +193,7 @@ jobs:
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
           grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
           # Info opsi tuning mana yang benar-benar menempel (tidak menggagalkan build)
-          grep -E 'ZRAM_LZ4|CONFIG_HZ=|KALLSYMS_ALL|SCHED_DEBUG|SCHEDSTATS|WAKE_BOOST|CONFIG_KEYS' kernel/out/.config || true
+          grep -E 'ZRAM_LZ4|CONFIG_HZ=|KALLSYMS_ALL|SCHED_DEBUG|SCHEDSTATS|WAKE_BOOST' kernel/out/.config || true
 
       - name: Build Image.gz-dtb
         run: |
