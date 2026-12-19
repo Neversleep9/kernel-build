@@ -89,6 +89,45 @@ jobs:
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
 
+      - name: Fix SUSFS SUS_MAP di proc_map_files_readdir
+        working-directory: kernel
+        run: |
+          cat > /tmp/fixmap.py <<'PY'
+          import re
+          f = 'fs/proc/base.c'
+          s = open(f).read()
+
+          # Pass 1 (hitung nr_files) harus melewati inode SUS_MAP juga,
+          # sama seperti pass 2. Kalau tidak, flex_array punya slot kosong
+          # (isi 0x6c) -> len = 0x6c6c6c6c -> kernel panic di proc_fill_cache.
+          pat = (r'for \(vma = mm->mmap, pos = 2; vma; vma = vma->vm_next\) \{\s*'
+                 r'if \(vma->vm_file && \+\+pos > ctx->pos\)\s*'
+                 r'nr_files\+\+;\s*\}')
+          new = (
+              'for (vma = mm->mmap, pos = 2; vma; vma = vma->vm_next) {\n'
+              '\t\tif (!vma->vm_file)\n'
+              '\t\t\tcontinue;\n'
+              '#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n'
+              '\t\tif (SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n'
+              '\t\t\tcontinue;\n'
+              '#endif\n'
+              '\t\tif (++pos > ctx->pos)\n'
+              '\t\t\tnr_files++;\n'
+              '\t}'
+          )
+          s, n = re.subn(pat, lambda m: new, s)
+          assert n == 1, ('pass 1 proc_map_files_readdir tidak cocok', n)
+
+          # Pengaman: pakai jumlah entri yang benar-benar terisi
+          pat2 = (r'(if \(flex_array_put\(fa, i\+\+, &info, GFP_KERNEL\)\)\s*BUG\(\);\s*\})(\s*\}\s*up_read\(&mm->mmap_sem\);)')
+          s, n = re.subn(pat2, lambda m: m.group(1) + '\n\t\tnr_files = i;' + m.group(2), s, count=1)
+          assert n == 1, ('penutup pass 2 tidak cocok', n)
+
+          open(f, 'w').write(s)
+          PY
+          python3 /tmp/fixmap.py
+          sed -n '/^proc_map_files_readdir/,/^}/p' fs/proc/base.c | head -80
+
       - name: Debug SUSFS di fs/proc (map_files)
         working-directory: kernel
         run: |
