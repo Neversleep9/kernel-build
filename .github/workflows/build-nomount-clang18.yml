@@ -89,6 +89,26 @@ jobs:
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
 
+      - name: Debug SUSFS di fs/proc (map_files)
+        working-directory: kernel
+        run: |
+          {
+            echo "===== git diff --stat fs/proc ====="
+            git diff --stat -- fs/proc
+            echo
+            echo "===== git diff fs/proc/base.c ====="
+            git diff -- fs/proc/base.c
+            echo
+            echo "===== baris susfs/SUS_MAP di fs/proc/*.c ====="
+            grep -n -i -E "susfs|SUS_MAP|nomount" fs/proc/*.c || true
+            echo
+            echo "===== proc_map_files_readdir (isi lengkap) ====="
+            sed -n '/^proc_map_files_readdir/,/^}/p' fs/proc/base.c
+            echo
+            echo "===== proc_map_files_get_link / lookup ====="
+            sed -n '/^proc_map_files_lookup/,/^}/p' fs/proc/base.c
+          } 2>&1 | tee /tmp/debug-base.txt
+
       - name: Pasang NoMount v1.1.1 (port 4.4)
         working-directory: kernel
         run: |
@@ -203,6 +223,8 @@ jobs:
           make -C kernel O=out ARCH=arm64 CC=clang-18 olddefconfig
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
           grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
+          echo "===== config SUSFS terkait =====" | tee -a /tmp/debug-base.txt
+          grep -E "SUSFS|NOMOUNT" kernel/out/.config | tee -a /tmp/debug-base.txt
 
       - name: Build Image.gz-dtb
         run: |
@@ -278,3 +300,11 @@ jobs:
           name: San-Soda-Oldcam-Qti-AnyKernel3
           path: San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip
           if-no-files-found: error
+
+      - name: Upload debug log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-base-susfs
+          path: /tmp/debug-base.txt
+          if-no-files-found: ignore
