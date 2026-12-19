@@ -1,0 +1,389 @@
+name: Build whyred San-Soda Oldcam-Qti (NoMount + clang18)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kernel (android-4.4-stable)
+        uses: actions/checkout@v4
+        with:
+          repository: Neversleep9/android_kernel_xiaomi_sdm660_44
+          ref: android-4.4-stable
+          path: kernel
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libelf-dev libncurses-dev \
+            build-essential gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            python3 python-is-python3 zip unzip ccache
+          wget https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 18
+
+      - name: Patch SUSFS (port 4.4)
+        working-directory: kernel
+        run: |
+          git init -q /tmp/nongki
+          git -C /tmp/nongki fetch -q --depth=1 https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd 9cf4a5cf8598f4ed0cb4ecf3513702eaf0d32a4b
+          git -C /tmp/nongki checkout -q FETCH_HEAD
+          # 3 bagian memang gagal di source ini, diperbaiki di bawah
+          patch -p1 < /tmp/nongki/Patches/Patch/susfs_patch_to_4.4.patch || true
+          test "$(find . -name '*.rej' | wc -l)" -eq 3
+          cat > /tmp/fix.py <<'PY'
+          def sub(f, old, new):
+              s = open(f).read()
+              assert s.count(old) == 1, (f, old, s.count(old))
+              open(f, 'w').write(s.replace(old, new))
+
+          # 1. inotify fdinfo: this tree prints inotify_mark_user_mask and ignored_mask:0
+          rej = open('fs/notify/fdinfo.c.rej').read()
+          start = rej.index('+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT')
+          block = '\n'.join(l[1:] for l in rej[start:].split('\n') if l.startswith('+')) + '\n'
+          block = block.replace('ignored_mask:%x ",', 'ignored_mask:0 ",').replace('mask, mark->ignored_mask);', 'inotify_mark_user_mask(mark));')
+          sub('fs/notify/fdinfo.c', '\tif (inode) {\n\t\tseq_printf(m, "inotify wd:', '\tif (inode) {\n' + block + '\t\tseq_printf(m, "inotify wd:')
+
+          # 2. proc/base.c include
+          sub('fs/proc/base.c', '#include <linux/posix-timers.h>\n', '#include <linux/posix-timers.h>\n#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n#include <linux/susfs_def.h>\n#endif\n')
+
+          # 3. cmdline.c: this tree already prints a patched command line
+          sub('fs/proc/cmdline.c', 'static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n', '''#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
+          extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+          #endif
+
+          static int cmdline_proc_show(struct seq_file *m, void *v)
+          {
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          \tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+          \t\tsusfs_spoof_cmdline_or_bootconfig(m);
+          \t\tseq_putc(m, '\\n');
+          \t\treturn 0;
+          \t}
+          #endif
+          ''')
+          PY
+          python3 /tmp/fix.py
+          find . \( -name '*.rej' -o -name '*.orig' \) -delete
+
+      - name: Pasang BakaSU v1.0.0
+        working-directory: kernel
+        run: |
+          BAKA_REF=5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac   # tag v1.0.0
+          curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKA_REF}/kernel/setup.sh" -o /tmp/ksu-setup.sh
+          sh /tmp/ksu-setup.sh "${BAKA_REF}"
+          {
+            echo "===== struktur setelah setup.sh ====="
+            ls -la | head -40
+            echo "--- drivers/*ksu* ---"
+            ls -la drivers | grep -i -E "kernelsu|ksu|baka" || true
+            echo "--- direktori KernelSU/BakaSU ---"
+            ls -d KernelSU BakaSU 2>/dev/null || true
+            echo "--- HEAD ---"
+            git -C KernelSU rev-parse HEAD 2>/dev/null || true
+            echo "===== simbol Kconfig KSU ====="
+            grep -rhn "^config KSU" KernelSU/kernel/Kconfig 2>/dev/null || true
+          } 2>&1 | tee /tmp/debug-bakasu.txt
+          # integritas pin: kalau direktori KernelSU ada, HEAD harus sama dengan commit v1.0.0
+          if [ -d KernelSU ]; then
+            test "$(git -C KernelSU rev-parse HEAD)" = "${BAKA_REF}"
+          fi
+
+      - name: Pasang hook SUSFS
+        working-directory: kernel
+        run: |
+          bash /tmp/nongki/Patches/susfs_inline_hook_patches.sh
+          grep -q ksu_handle_execveat fs/exec.c
+          grep -q ksu_handle_faccessat fs/open.c
+          grep -q ksu_handle_stat fs/stat.c
+          grep -q ksu_handle_sys_reboot kernel/reboot.c
+          grep -q ksu_handle_setresuid kernel/sys.c
+
+      - name: Fix SUSFS SUS_MAP di proc_map_files_readdir
+        working-directory: kernel
+        run: |
+          cat > /tmp/fixmap.py <<'PY'
+          import re
+          f = 'fs/proc/base.c'
+          s = open(f).read()
+
+          # Pass 1 (hitung nr_files) harus melewati inode SUS_MAP juga,
+          # sama seperti pass 2. Kalau tidak, flex_array punya slot kosong
+          # (isi 0x6c) -> len = 0x6c6c6c6c -> kernel panic di proc_fill_cache.
+          pat = (r'for \(vma = mm->mmap, pos = 2; vma; vma = vma->vm_next\) \{\s*'
+                 r'if \(vma->vm_file && \+\+pos > ctx->pos\)\s*'
+                 r'nr_files\+\+;\s*\}')
+          new = (
+              'for (vma = mm->mmap, pos = 2; vma; vma = vma->vm_next) {\n'
+              '\t\tif (!vma->vm_file)\n'
+              '\t\t\tcontinue;\n'
+              '#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n'
+              '\t\tif (SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n'
+              '\t\t\tcontinue;\n'
+              '#endif\n'
+              '\t\tif (++pos > ctx->pos)\n'
+              '\t\t\tnr_files++;\n'
+              '\t}'
+          )
+          s, n = re.subn(pat, lambda m: new, s)
+          assert n == 1, ('pass 1 proc_map_files_readdir tidak cocok', n)
+
+          # Pengaman: pakai jumlah entri yang benar-benar terisi
+          pat2 = (r'(if \(flex_array_put\(fa, i\+\+, &info, GFP_KERNEL\)\)\s*BUG\(\);\s*\})(\s*\}\s*up_read\(&mm->mmap_sem\);)')
+          s, n = re.subn(pat2, lambda m: m.group(1) + '\n\t\tnr_files = i;' + m.group(2), s, count=1)
+          assert n == 1, ('penutup pass 2 tidak cocok', n)
+
+          open(f, 'w').write(s)
+          PY
+          python3 /tmp/fixmap.py
+          sed -n '/^proc_map_files_readdir/,/^}/p' fs/proc/base.c | head -80
+
+      - name: Debug SUSFS di fs/proc (map_files)
+        working-directory: kernel
+        run: |
+          {
+            echo "===== git diff --stat fs/proc ====="
+            git diff --stat -- fs/proc
+            echo
+            echo "===== git diff fs/proc/base.c ====="
+            git diff -- fs/proc/base.c
+            echo
+            echo "===== baris susfs/SUS_MAP di fs/proc/*.c ====="
+            grep -n -i -E "susfs|SUS_MAP|nomount" fs/proc/*.c || true
+            echo
+            echo "===== proc_map_files_readdir (isi lengkap) ====="
+            sed -n '/^proc_map_files_readdir/,/^}/p' fs/proc/base.c
+            echo
+            echo "===== proc_map_files_get_link / lookup ====="
+            sed -n '/^proc_map_files_lookup/,/^}/p' fs/proc/base.c
+          } 2>&1 | tee /tmp/debug-base.txt
+
+      - name: Pasang NoMount v1.1.1 (port 4.4)
+        working-directory: kernel
+        run: |
+          git clone --depth=1 -b v1.1.1 https://github.com/maxsteeel/nomount /tmp/nomount
+          test "$(git -C /tmp/nomount rev-parse HEAD)" = "ec13c264c55c6c3ef7841a5961386ccb5917c1e1"
+          # 1 bagian readdir.c memang gagal di 4.4, diperbaiki di bawah
+          patch -p1 < /tmp/nomount/kernel/patches/nomount_4.9_kernel_integration.patch || true
+          test "$(find . -name '*.rej' | wc -l)" -eq 1
+          test -f fs/readdir.c.rej
+          cp /tmp/nomount/kernel/src/nomount.[ch] fs/
+          cat > /tmp/nm44.py <<'PY'
+          import re
+
+          def edit(f, old, new, count=1):
+              s = open(f).read()
+              assert s.count(old) == count, (f, old, s.count(old))
+              open(f, 'w').write(s.replace(old, new))
+
+          # readdir.c: 4.4 belum punya iterate_shared.
+          # FIX: filesystem proc (mis. /proc/<pid>/map_files) TIDAK boleh lewat
+          # hook NoMount, karena bikin kernel panic di proc_fill_cache.
+          call = '\t\tres = file->f_op->iterate(file, ctx);\n\t\tfile->f_pos = ctx->pos;'
+          new_call = (
+              '#ifdef CONFIG_NOMOUNT\n'
+              '\t\tif (file->f_path.dentry->d_sb->s_magic == PROC_SUPER_MAGIC)\n'
+              '\t\t\tres = file->f_op->iterate(file, ctx);\n'
+              '\t\telse\n'
+              '\t\t\tres = nomount_handle_iterate_dir(file, ctx);\n'
+              '#else\n'
+              '\t\tres = file->f_op->iterate(file, ctx);\n'
+              '#endif\n'
+              '\t\tfile->f_pos = ctx->pos;'
+          )
+          edit('fs/readdir.c', call, new_call)
+          edit('fs/readdir.c', '#include <linux/syscalls.h>\n',
+               '#include <linux/syscalls.h>\n#include <linux/magic.h>\n')
+
+          f = 'fs/nomount.c'
+          s = open(f).read()
+          s = s.replace('full_name_hash(NULL, ', 'full_name_hash(')
+          s = s.replace('in_compat_syscall()', 'is_compat_task()')
+          s = s.replace('#include', '#include <linux/compat.h>\n#include', 1)
+
+          # iterate_shared -> iterate (regex, tahan beda spasi/tab)
+          pat1 = (r'if \(file->f_op->iterate_shared\)\s*'
+                  r'return file->f_op->iterate_shared\(file, ctx\);\s*'
+                  r'#if LINUX_VERSION_CODE[^\n]*\n\s*'
+                  r'else if \(file->f_op->iterate\)\s*'
+                  r'return file->f_op->iterate\(file, ctx\);\s*'
+                  r'#endif\s*'
+                  r'return -ENOTDIR;')
+          rep1 = 'if (file->f_op->iterate)\n\t\treturn file->f_op->iterate(file, ctx);\n\treturn -ENOTDIR;'
+          s, n = re.subn(pat1, lambda m: rep1, s)
+          assert n == 1, ('pola iterate_shared #1 tidak cocok', n)
+
+          pat2 = (r'if \(file->f_op->iterate_shared\)\s*'
+                  r'res = file->f_op->iterate_shared\(file, ctx\);\s*'
+                  r'#if LINUX_VERSION_CODE[^\n]*\n\s*'
+                  r'else if \(file->f_op->iterate\)\s*'
+                  r'return file->f_op->iterate\(file, ctx\);\s*'
+                  r'#endif\s*'
+                  r'else\s*'
+                  r'return -ENOTDIR;')
+          rep2 = 'if (file->f_op->iterate)\n\t\tres = file->f_op->iterate(file, ctx);\n\telse\n\t\treturn -ENOTDIR;'
+          s, n = re.subn(pat2, lambda m: rep2, s)
+          assert n == 1, ('pola iterate_shared #2 tidak cocok', n)
+
+          open(f, 'w').write(s)
+          PY
+          python3 /tmp/nm44.py
+          find . \( -name '*.rej' -o -name '*.orig' \) -delete
+          grep -n "PROC_SUPER_MAGIC" fs/readdir.c
+
+      - name: Patch charging versi CN
+        working-directory: kernel
+        run: |
+          cat > /tmp/cn.py <<'PY'
+          import re
+          def sub(f, pat, new):
+              s = open(f).read()
+              s, n = re.subn(pat, new, s)
+              assert n == 1, ('pola tidak cocok', f, pat, n)
+              open(f, 'w').write(s)
+          d = 'drivers/power/supply/qcom/'
+          fg = d + 'qpnp-fg-gen3.c'
+          sm = d + 'smb1351-charger.c'
+          sub(fg, r'int hwc_check_global;', 'int hwc_check_global;\nint hwc_check_cn;')
+          sub(fg, r'(static int __init hwc_setup\(char \*s\)\n\{\n)', r'\1\thwc_check_cn = !strcmp(s, "CN");\n')
+          sub(sm, r'extern int hwc_check_global;', 'extern int hwc_check_global;\nextern int hwc_check_cn;')
+          sub(sm, r'if \(hwc_check_global\) \{', 'if (hwc_check_global || hwc_check_cn) {')
+          sub(sm, r'Global hasn\'t smb1350 ragulator', 'Global/CN: smb1351 parallel dimatikan')
+          PY
+          python3 /tmp/cn.py
+          git diff drivers/power/supply/qcom/qpnp-fg-gen3.c drivers/power/supply/qcom/smb1351-charger.c
+
+      - name: Configure whyred_defconfig
+        run: |
+          make -C kernel O=out ARCH=arm64 CC=clang-18 whyred_defconfig
+          grep -qx 'CONFIG_INPUT_QTI_HAPTICS=y' kernel/out/.config
+          grep -qx '# CONFIG_XIAOMI_NEW_CAMERA_BLOBS is not set' kernel/out/.config
+          grep -qx '# CONFIG_XIAOMI_MIUI_Q_CAMERA_BLOBS is not set' kernel/out/.config
+
+      - name: Ganti nama kernel
+        run: |
+          PAT='^CONFIG_[A-Z0-9_]*(DEBUG|SCHEDSTATS|PROFILING|LOCKDEP|PROVE_LOCKING|POISON|KMEMLEAK)[A-Z0-9_]*=y'
+          grep -E "$PAT" kernel/out/.config | sort > /tmp/dbg_before.txt || true
+          rm -f kernel/localversion*
+          kernel/scripts/config --file kernel/out/.config \
+            --set-str LOCALVERSION "-San-Soda_Oldcam-Qti" \
+            -d LOCALVERSION_AUTO
+          kernel/scripts/config --file kernel/out/.config \
+            -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
+            -e KSU_MULTI_MANAGER_SUPPORT -e KALLSYMS_ALL
+          # matikan debug yang tidak terpakai (daily driver). Yang sengaja DIPERTAHANKAN:
+          # DEBUG_FS, SCHED_DEBUG, KALLSYMS, FTRACE, DEBUG_LIST, watchdog/lockup detector
+          kernel/scripts/config --file kernel/out/.config \
+            -d KSU_SUSFS_ENABLE_LOG \
+            -d SCHEDSTATS -d PROFILING \
+            -d LOCKDEP -d PROVE_LOCKING -d DEBUG_LOCK_ALLOC \
+            -d DEBUG_SPINLOCK -d DEBUG_MUTEXES -d DEBUG_RT_MUTEXES \
+            -d DEBUG_ATOMIC_SLEEP -d DEBUG_PREEMPT \
+            -d DEBUG_STACK_USAGE -d DEBUG_OBJECTS -d DEBUG_KMEMLEAK \
+            -d DEBUG_PAGEALLOC -d PAGE_POISONING -d SLUB_DEBUG_ON -d DEBUG_VM
+          make -C kernel O=out ARCH=arm64 CC=clang-18 olddefconfig
+          grep -E "$PAT" kernel/out/.config | sort > /tmp/dbg_after.txt || true
+          {
+            echo "===== config debug AKTIF sebelum ($(wc -l < /tmp/dbg_before.txt)) ====="
+            cat /tmp/dbg_before.txt
+            echo "===== config debug AKTIF sesudah ($(wc -l < /tmp/dbg_after.txt)) ====="
+            cat /tmp/dbg_after.txt
+            echo "===== diff (< dimatikan, > baru) ====="
+            diff /tmp/dbg_before.txt /tmp/dbg_after.txt || true
+          } 2>&1 | tee -a /tmp/debug-base.txt
+          grep -qx 'CONFIG_KSU=y' kernel/out/.config
+          grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
+          grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
+          echo "===== config SUSFS terkait =====" | tee -a /tmp/debug-base.txt
+          grep -E "KSU|SUSFS|NOMOUNT" kernel/out/.config | tee -a /tmp/debug-base.txt
+
+      - name: Build Image.gz-dtb
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make -j"$(nproc --all)" -C kernel O=out \
+            ARCH=arm64 \
+            CC=clang-18 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LOCALVERSION= \
+            Image.gz-dtb
+
+      - name: Verify output
+        run: |
+          cat kernel/out/include/config/kernel.release
+          ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
+          find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -exec ls -lh {} \;
+          test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
+
+      - name: Upload Image.gz-dtb
+        uses: actions/upload-artifact@v4
+        with:
+          name: San-Soda-Oldcam-Qti-Image.gz-dtb
+          path: kernel/out/arch/arm64/boot/Image.gz-dtb
+          if-no-files-found: error
+
+      - name: Package AnyKernel3 zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
+          cat > anykernel/anykernel.sh <<'AK3'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+          ### AnyKernel setup
+          # global properties
+          properties() { '
+          kernel.string=San-Soda Oldcam-Qti
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=whyred
+          device.name2=whyred_global
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+          # boot shell variables
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh;
+          # boot install
+          dump_boot;
+          write_boot;
+          ## end boot install
+          AK3
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
+          cd anykernel
+          zip -r9 ../San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip . \
+            -x '.git/*' '.github/*' 'README.md'
+          cd ..
+          ls -lh San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip
+          unzip -l San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip | grep -E 'anykernel.sh|Image.gz-dtb|META-INF'
+
+      - name: Upload AnyKernel3 zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: San-Soda-Oldcam-Qti-AnyKernel3
+          path: San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip
+          if-no-files-found: error
+
+      - name: Upload debug log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-base-susfs
+          path: |
+            /tmp/debug-base.txt
+            /tmp/debug-bakasu.txt
+          if-no-files-found: ignore
