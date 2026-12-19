@@ -100,46 +100,67 @@ jobs:
           test -f fs/readdir.c.rej
           cp /tmp/nomount/kernel/src/nomount.[ch] fs/
           cat > /tmp/nm44.py <<'PY'
+          import re
+
           def edit(f, old, new, count=1):
               s = open(f).read()
               assert s.count(old) == count, (f, old, s.count(old))
               open(f, 'w').write(s.replace(old, new))
-          # readdir.c: 4.4 belum punya iterate_shared
+
+          # readdir.c: 4.4 belum punya iterate_shared.
+          # FIX: filesystem proc (mis. /proc/<pid>/map_files) TIDAK boleh lewat
+          # hook NoMount, karena bikin kernel panic di proc_fill_cache.
           call = '\t\tres = file->f_op->iterate(file, ctx);\n\t\tfile->f_pos = ctx->pos;'
-          edit('fs/readdir.c', call, '#ifdef CONFIG_NOMOUNT\n\t\tres = nomount_handle_iterate_dir(file, ctx);\n#else\n\t\tres = file->f_op->iterate(file, ctx);\n#endif\n\t\tfile->f_pos = ctx->pos;')
+          new_call = (
+              '#ifdef CONFIG_NOMOUNT\n'
+              '\t\tif (file->f_path.dentry->d_sb->s_magic == PROC_SUPER_MAGIC)\n'
+              '\t\t\tres = file->f_op->iterate(file, ctx);\n'
+              '\t\telse\n'
+              '\t\t\tres = nomount_handle_iterate_dir(file, ctx);\n'
+              '#else\n'
+              '\t\tres = file->f_op->iterate(file, ctx);\n'
+              '#endif\n'
+              '\t\tfile->f_pos = ctx->pos;'
+          )
+          edit('fs/readdir.c', call, new_call)
+          edit('fs/readdir.c', '#include <linux/syscalls.h>\n',
+               '#include <linux/syscalls.h>\n#include <linux/magic.h>\n')
+
           f = 'fs/nomount.c'
           s = open(f).read()
           s = s.replace('full_name_hash(NULL, ', 'full_name_hash(')
           s = s.replace('in_compat_syscall()', 'is_compat_task()')
           s = s.replace('#include', '#include <linux/compat.h>\n#include', 1)
+
+          # iterate_shared -> iterate (regex, tahan beda spasi/tab)
+          pat1 = (r'if \(file->f_op->iterate_shared\)\s*'
+                  r'return file->f_op->iterate_shared\(file, ctx\);\s*'
+                  r'#if LINUX_VERSION_CODE[^\n]*\n\s*'
+                  r'else if \(file->f_op->iterate\)\s*'
+                  r'return file->f_op->iterate\(file, ctx\);\s*'
+                  r'#endif\s*'
+                  r'return -ENOTDIR;')
+          rep1 = 'if (file->f_op->iterate)\n\t\treturn file->f_op->iterate(file, ctx);\n\treturn -ENOTDIR;'
+          s, n = re.subn(pat1, lambda m: rep1, s)
+          assert n == 1, ('pola iterate_shared #1 tidak cocok', n)
+
+          pat2 = (r'if \(file->f_op->iterate_shared\)\s*'
+                  r'res = file->f_op->iterate_shared\(file, ctx\);\s*'
+                  r'#if LINUX_VERSION_CODE[^\n]*\n\s*'
+                  r'else if \(file->f_op->iterate\)\s*'
+                  r'return file->f_op->iterate\(file, ctx\);\s*'
+                  r'#endif\s*'
+                  r'else\s*'
+                  r'return -ENOTDIR;')
+          rep2 = 'if (file->f_op->iterate)\n\t\tres = file->f_op->iterate(file, ctx);\n\telse\n\t\treturn -ENOTDIR;'
+          s, n = re.subn(pat2, lambda m: rep2, s)
+          assert n == 1, ('pola iterate_shared #2 tidak cocok', n)
+
           open(f, 'w').write(s)
-          old = """        if (file->f_op->iterate_shared)
-                      return file->f_op->iterate_shared(file, ctx);
-          #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-                  else if (file->f_op->iterate)
-                      return file->f_op->iterate(file, ctx);
-          #endif
-                  return -ENOTDIR;"""
-          new = """        if (file->f_op->iterate)
-                      return file->f_op->iterate(file, ctx);
-                  return -ENOTDIR;"""
-          edit(f, old, new)
-          old = """        if (file->f_op->iterate_shared)
-                      res = file->f_op->iterate_shared(file, ctx);
-          #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-                  else if (file->f_op->iterate)
-                      return file->f_op->iterate(file, ctx);
-          #endif
-                  else
-                      return -ENOTDIR;"""
-          new = """        if (file->f_op->iterate)
-                      res = file->f_op->iterate(file, ctx);
-                  else
-                      return -ENOTDIR;"""
-          edit(f, old, new)
           PY
           python3 /tmp/nm44.py
           find . \( -name '*.rej' -o -name '*.orig' \) -delete
+          grep -n "PROC_SUPER_MAGIC" fs/readdir.c
 
       - name: Patch charging versi CN
         working-directory: kernel
