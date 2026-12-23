@@ -1,14 +1,44 @@
-name: Build whyred San-Soda Oldcam-Qti (NoMount + clang18)
+name: Build whyred San-Soda Oldcam-Qti (NoMount + AOSP Clang)
 
 on:
   workflow_dispatch:
+    inputs:
+      local_version:
+        description: 'Local version (kosong = -San-Soda_Oldcam-Qti)'
+        required: false
+        default: ''
+      clang_tag:
+        description: 'Tag rilis AOSP Clang (kosong = terbaru)'
+        required: false
+        default: ''
+      droidspace:
+        description: 'Aktifkan config DroidSpace'
+        type: boolean
+        default: true
+      artifact_scope:
+        description: 'File yang diupload'
+        type: choice
+        default: 'ringkas'
+        options:
+          - ringkas
+          - lengkap
+      tg_chat_id:
+        description: 'Chat ID Telegram (kosong = pakai secret)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+env:
+  TC_DIR: ${{ github.workspace }}/toolchain/aosp-clang
+  AOSP_CLANG_REPO: Neebe3289/aosp-clang
+  CUSTOM_CFLAGS: "-march=armv8-a -mno-outline"
+
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 350
     steps:
       - name: Checkout kernel (android-4.4-stable)
         uses: actions/checkout@v4
@@ -18,14 +48,54 @@ jobs:
           path: kernel
 
       - name: Install build dependencies
+        id: meta
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             bc bison flex libssl-dev libelf-dev libncurses-dev \
             build-essential gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
             python3 python-is-python3 zip unzip ccache
-          wget https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 18
+          echo "name=San-Soda-Oldcam-Qti-whyred-$(TZ=Asia/Jakarta date +%d%m%Y)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup AOSP Clang
+        id: aosp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLANG_TAG: ${{ inputs.clang_tag }}
+        run: |
+          NAME="$CLANG_TAG"
+          if [ -z "$NAME" ]; then
+            NAME=$(gh api "repos/$AOSP_CLANG_REPO/releases?per_page=30" --jq '
+              [.[] | select((.draft or .prerelease) | not)
+                | select(.tag_name as $t | any(.assets[]; .name == $t + ".tar.gz"))]
+                | sort_by(.tag_name | split("-") | last | tonumber? // 0)
+                | last.tag_name // empty')
+          fi
+          [ -n "$NAME" ] || { echo "::error::rilis AOSP Clang tidak ditemukan"; exit 1; }
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          mkdir -p "$TC_DIR"
+          curl -L --fail --retry 5 --retry-delay 10 --retry-all-errors \
+            "https://github.com/$AOSP_CLANG_REPO/releases/download/$NAME/$NAME.tar.gz" \
+            -o /tmp/clang.tar.gz
+          tar -xzf /tmp/clang.tar.gz -C "$TC_DIR"
+          rm -f /tmp/clang.tar.gz
+          "$TC_DIR/bin/clang" --version | tee /tmp/clang_version.txt
+          grep -q '^Android' /tmp/clang_version.txt || { echo "::error::bukan AOSP clang"; exit 1; }
+          echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache44-${{ steps.aosp.outputs.name }}-${{ github.run_id }}
+          restore-keys: |
+            ccache44-${{ steps.aosp.outputs.name }}-
+
+      - name: Setup ccache
+        run: |
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          CCACHE_DIR="$HOME/.ccache" ccache -M 5G
+          CCACHE_DIR="$HOME/.ccache" ccache -z
 
       - name: Patch SUSFS (port 4.4)
         working-directory: kernel
@@ -77,20 +147,7 @@ jobs:
         run: |
           BAKA_REF=5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac   # tag v1.0.0
           curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKA_REF}/kernel/setup.sh" -o /tmp/ksu-setup.sh
-          sh /tmp/ksu-setup.sh "${BAKA_REF}"
-          {
-            echo "===== struktur setelah setup.sh ====="
-            ls -la | head -40
-            echo "--- drivers/*ksu* ---"
-            ls -la drivers | grep -i -E "kernelsu|ksu|baka" || true
-            echo "--- direktori KernelSU/BakaSU ---"
-            ls -d KernelSU BakaSU 2>/dev/null || true
-            echo "--- HEAD ---"
-            git -C KernelSU rev-parse HEAD 2>/dev/null || true
-            echo "===== simbol Kconfig KSU ====="
-            grep -rhn "^config KSU" KernelSU/kernel/Kconfig 2>/dev/null || true
-          } 2>&1 | tee /tmp/debug-bakasu.txt
-          # integritas pin: kalau direktori KernelSU ada, HEAD harus sama dengan commit v1.0.0
+          sh /tmp/ksu-setup.sh "${BAKA_REF}" 2>&1 | tee /tmp/debug-bakasu.txt
           if [ -d KernelSU ]; then
             test "$(git -C KernelSU rev-parse HEAD)" = "${BAKA_REF}"
           fi
@@ -142,27 +199,7 @@ jobs:
           open(f, 'w').write(s)
           PY
           python3 /tmp/fixmap.py
-          sed -n '/^proc_map_files_readdir/,/^}/p' fs/proc/base.c | head -80
-
-      - name: Debug SUSFS di fs/proc (map_files)
-        working-directory: kernel
-        run: |
-          {
-            echo "===== git diff --stat fs/proc ====="
-            git diff --stat -- fs/proc
-            echo
-            echo "===== git diff fs/proc/base.c ====="
-            git diff -- fs/proc/base.c
-            echo
-            echo "===== baris susfs/SUS_MAP di fs/proc/*.c ====="
-            grep -n -i -E "susfs|SUS_MAP|nomount" fs/proc/*.c || true
-            echo
-            echo "===== proc_map_files_readdir (isi lengkap) ====="
-            sed -n '/^proc_map_files_readdir/,/^}/p' fs/proc/base.c
-            echo
-            echo "===== proc_map_files_get_link / lookup ====="
-            sed -n '/^proc_map_files_lookup/,/^}/p' fs/proc/base.c
-          } 2>&1 | tee /tmp/debug-base.txt
+          git diff -- fs/proc/base.c > /tmp/debug-base.txt
 
       - name: Pasang NoMount v1.1.1 (port 4.4)
         working-directory: kernel
@@ -257,87 +294,75 @@ jobs:
           sub(sm, r'Global hasn\'t smb1350 ragulator', 'Global/CN: smb1351 parallel dimatikan')
           PY
           python3 /tmp/cn.py
-          git diff drivers/power/supply/qcom/qpnp-fg-gen3.c drivers/power/supply/qcom/smb1351-charger.c
 
       - name: Configure whyred_defconfig
+        env:
+          LOCAL_VERSION: ${{ inputs.local_version }}
+          DROIDSPACE: ${{ inputs.droidspace }}
         run: |
-          make -C kernel O=out ARCH=arm64 CC=clang-18 whyred_defconfig
+          make -C kernel O=out ARCH=arm64 CC=clang whyred_defconfig
           grep -qx 'CONFIG_INPUT_QTI_HAPTICS=y' kernel/out/.config
           grep -qx '# CONFIG_XIAOMI_NEW_CAMERA_BLOBS is not set' kernel/out/.config
           grep -qx '# CONFIG_XIAOMI_MIUI_Q_CAMERA_BLOBS is not set' kernel/out/.config
-
-      - name: Ganti nama kernel
-        run: |
-          PAT='^CONFIG_[A-Z0-9_]*(DEBUG|SCHEDSTATS|PROFILING|LOCKDEP|PROVE_LOCKING|POISON|KMEMLEAK)[A-Z0-9_]*=y'
-          grep -E "$PAT" kernel/out/.config | sort > /tmp/dbg_before.txt || true
           rm -f kernel/localversion*
-          kernel/scripts/config --file kernel/out/.config \
-            --set-str LOCALVERSION "-San-Soda_Oldcam-Qti" \
-            -d LOCALVERSION_AUTO
-          kernel/scripts/config --file kernel/out/.config \
-            -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
-            -e KSU_MULTI_MANAGER_SUPPORT -e KALLSYMS_ALL
-          # matikan debug yang tidak terpakai (daily driver). Yang sengaja DIPERTAHANKAN:
-          # DEBUG_FS, SCHED_DEBUG, KALLSYMS, FTRACE, DEBUG_LIST, watchdog/lockup detector
-          kernel/scripts/config --file kernel/out/.config \
-            -d KSU_SUSFS_ENABLE_LOG \
+          cfg() { kernel/scripts/config --file kernel/out/.config "$@"; }
+          cfg --set-str LOCALVERSION "${LOCAL_VERSION:--San-Soda_Oldcam-Qti}" -d LOCALVERSION_AUTO
+          cfg -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
+            -e KSU_MULTI_MANAGER_SUPPORT -e KALLSYMS_ALL -e AUDIT
+          if [ "$DROIDSPACE" = "true" ]; then
+            cfg -e SYSVIPC -e NAMESPACES -e PID_NS -e IPC_NS -e DEVTMPFS
+          fi
+          cfg -d KSU_SUSFS_ENABLE_LOG \
             -d SCHEDSTATS -d PROFILING \
             -d LOCKDEP -d PROVE_LOCKING -d DEBUG_LOCK_ALLOC \
             -d DEBUG_SPINLOCK -d DEBUG_MUTEXES -d DEBUG_RT_MUTEXES \
             -d DEBUG_ATOMIC_SLEEP -d DEBUG_PREEMPT \
             -d DEBUG_STACK_USAGE -d DEBUG_OBJECTS -d DEBUG_KMEMLEAK \
             -d DEBUG_PAGEALLOC -d PAGE_POISONING -d SLUB_DEBUG_ON -d DEBUG_VM
-          make -C kernel O=out ARCH=arm64 CC=clang-18 olddefconfig
-          grep -E "$PAT" kernel/out/.config | sort > /tmp/dbg_after.txt || true
-          {
-            echo "===== config debug AKTIF sebelum ($(wc -l < /tmp/dbg_before.txt)) ====="
-            cat /tmp/dbg_before.txt
-            echo "===== config debug AKTIF sesudah ($(wc -l < /tmp/dbg_after.txt)) ====="
-            cat /tmp/dbg_after.txt
-            echo "===== diff (< dimatikan, > baru) ====="
-            diff /tmp/dbg_before.txt /tmp/dbg_after.txt || true
-          } 2>&1 | tee -a /tmp/debug-base.txt
+          make -C kernel O=out ARCH=arm64 CC=clang olddefconfig
           grep -qx 'CONFIG_KSU=y' kernel/out/.config
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
           grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
-          echo "===== config SUSFS terkait =====" | tee -a /tmp/debug-base.txt
-          grep -E "KSU|SUSFS|NOMOUNT" kernel/out/.config | tee -a /tmp/debug-base.txt
+          grep -E "KSU|SUSFS|NOMOUNT|SYSVIPC|PID_NS|IPC_NS|DEVTMPFS" kernel/out/.config
+
+      - name: Cek I/O scheduler
+        run: |
+          grep -E 'IOSCHED|DEFAULT_(CFQ|BFQ|DEADLINE|NOOP)' kernel/out/.config || true
+          ls kernel/block/*iosched* kernel/block/bfq* 2>/dev/null || true
 
       - name: Build Image.gz-dtb
+        id: build
         run: |
-          export ARCH=arm64
-          export SUBARCH=arm64
+          set -o pipefail
+          START=$(date +%s)
           make -j"$(nproc --all)" -C kernel O=out \
-            ARCH=arm64 \
-            CC=clang-18 \
+            ARCH=arm64 SUBARCH=arm64 \
+            CC="ccache clang" \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="$CUSTOM_CFLAGS" \
+            KBUILD_BUILD_USER=Neversleep9 \
+            KBUILD_BUILD_HOST=localhost \
             LOCALVERSION= \
-            Image.gz-dtb
+            Image.gz-dtb 2>&1 | tee build.log
+          ccache -s | tee -a build.log
+          D=$(( $(date +%s) - START ))
+          echo "duration=$((D / 60))m $((D % 60))s" >> "$GITHUB_OUTPUT"
 
       - name: Verify output
         run: |
           cat kernel/out/include/config/kernel.release
           ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
-          find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -exec ls -lh {} \;
           test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
 
-      - name: Upload Image.gz-dtb
-        uses: actions/upload-artifact@v4
-        with:
-          name: San-Soda-Oldcam-Qti-Image.gz-dtb
-          path: kernel/out/arch/arm64/boot/Image.gz-dtb
-          if-no-files-found: error
-
       - name: Package AnyKernel3 zip
+        id: zip
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
           cat > anykernel/anykernel.sh <<'AK3'
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
-          ### AnyKernel setup
-          # global properties
           properties() { '
           kernel.string=San-Soda Oldcam-Qti
           do.devicecheck=1
@@ -350,40 +375,101 @@ jobs:
           supported.versions=
           supported.patchlevels=
           supported.vendorpatchlevels=
-          '; } # end properties
-          # boot shell variables
+          '; }
           BLOCK=/dev/block/bootdevice/by-name/boot;
           IS_SLOT_DEVICE=0;
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
-          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
           . tools/ak3-core.sh;
-          # boot install
           dump_boot;
           write_boot;
-          ## end boot install
           AK3
-          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
-          cd anykernel
-          zip -r9 ../San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip . \
-            -x '.git/*' '.github/*' 'README.md'
-          cd ..
-          ls -lh San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip
-          unzip -l San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip | grep -E 'anykernel.sh|Image.gz-dtb|META-INF'
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/
+          ZIP="$GITHUB_WORKSPACE/${{ steps.meta.outputs.name }}.zip"
+          (cd anykernel && zip -r9 "$ZIP" . -x '.git/*' '.github/*' README.md)
+          unzip -tq "$ZIP"
+          echo "path=$ZIP" >> "$GITHUB_OUTPUT"
 
       - name: Upload AnyKernel3 zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: San-Soda-Oldcam-Qti-AnyKernel3
-          path: San-Soda_Oldcam-Qti-whyred-AnyKernel3.zip
+          path: ${{ steps.zip.outputs.path }}
+          archive: false
           if-no-files-found: error
 
-      - name: Upload debug log
+      - name: Kirim Telegram
+        env:
+          TG_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT: ${{ inputs.tg_chat_id || secrets.TG_CHAT_ID }}
+          ZIP: ${{ steps.zip.outputs.path }}
+          DURATION: ${{ steps.build.outputs.duration }}
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
+            echo "::warning::secret Telegram belum diisi, dilewati"; exit 0
+          fi
+          has() { if grep -qx "CONFIG_$1=y" kernel/out/.config; then echo ✅; else echo ❌; fi; }
+          DS=✅
+          for c in SYSVIPC PID_NS IPC_NS DEVTMPFS; do [ "$(has $c)" = ✅ ] || DS=❌; done
+          MANAGER=$(grep -m1 -hoE 'version code: [0-9]+' build.log | grep -oE '[0-9]+' || echo -)
+          SUSFS=$(grep -hoE 'SUSFS_VERSION "[^"]+"' kernel/include/linux/susfs*.h | cut -d'"' -f2 || true)
+          INFO=$(printf '%s\n' \
+            "Device: whyred" \
+            "Kernel: $(cat kernel/out/include/config/kernel.release)" \
+            "" \
+            "Root: BakaSU (manager $MANAGER)" \
+            "$(has KSU_SUSFS) SUSFS $SUSFS" \
+            "$(has NOMOUNT) NoMount v1.1.1" \
+            "$DS DroidSpace" \
+            "" \
+            "Build: $DURATION" \
+            "Dev: Neversleep9")
+          RICH=$(jq -nc --arg info "$INFO" --arg sha "$(sha256sum "$ZIP" | cut -d' ' -f1)" \
+            '{blocks: [
+              {type: "document", document: {type: "document", media: "attach://zip"}},
+              {type: "heading", size: 1, text: "San-Soda Kernel"},
+              {type: "pre", text: $info},
+              {type: "paragraph", text: ["SHA256: ", {type: "code", text: $sha}]},
+              {type: "buttons", buttons: [
+                {text: "Kernel Source", url: "https://github.com/Neversleep9/android_kernel_xiaomi_sdm660_44", style: "primary"},
+                {text: "Manager", url: "https://t.me/BakaSU_Grp/4", style: "success"}
+              ]}
+            ]}')
+          HTTP=$(curl -sS -o tg.json -w '%{http_code}' \
+            -F chat_id="$TG_CHAT" \
+            --form-string rich_message="$RICH" \
+            -F zip=@"$ZIP" \
+            "https://api.telegram.org/bot${TG_TOKEN}/sendRichMessage")
+          [ "$HTTP" = 200 ] || { cat tg.json; echo "::error::kirim Telegram gagal ($HTTP)"; exit 1; }
+
+      - name: Upload file lengkap
+        if: ${{ inputs.artifact_scope == 'lengkap' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.name }}-out
+          path: |
+            kernel/out/arch/arm64/boot/Image.gz-dtb
+            kernel/out/System.map
+            kernel/out/vmlinux
+
+      - name: Upload log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: debug-base-susfs
+          name: ${{ steps.meta.outputs.name }}-log
+          include-hidden-files: true
           path: |
+            build.log
+            kernel/out/.config
             /tmp/debug-base.txt
             /tmp/debug-bakasu.txt
           if-no-files-found: ignore
+
+      - name: Build summary
+        if: always()
+        run: |
+          {
+            echo "## Ringkasan Build"
+            echo "- Clang: ${{ steps.aosp.outputs.name }}"
+            echo "- Waktu: ${{ steps.build.outputs.duration }}"
+            echo "- Status: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
