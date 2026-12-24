@@ -445,7 +445,7 @@ jobs:
               ]}
             ]}')
           HTTP=$(curl -sS -o tg.json -w '%{http_code}' \
-            -F chat_id="$TG_CHAT" \
+            --form-string chat_id="$TG_CHAT" \
             --form-string rich_message="$RICH" \
             -F zip=@"$ZIP" \
             "https://api.telegram.org/bot${TG_TOKEN}/sendRichMessage")
