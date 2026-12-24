@@ -22,6 +22,10 @@ on:
         options:
           - ringkas
           - lengkap
+      build_timestamp:
+        description: 'Timestamp build (kosong = waktu sekarang WIB)'
+        required: false
+        default: ''
       tg_chat_id:
         description: 'Chat ID Telegram (kosong = pakai secret)'
         required: false
@@ -332,8 +336,11 @@ jobs:
 
       - name: Build Image.gz-dtb
         id: build
+        env:
+          BUILD_TS: ${{ inputs.build_timestamp }}
         run: |
           set -o pipefail
+          TS="${BUILD_TS:-$(TZ=Asia/Jakarta date +'%a %b %d %H:%M:%S WIB %Y')}"
           START=$(date +%s)
           make -j"$(nproc --all)" -C kernel O=out \
             ARCH=arm64 SUBARCH=arm64 \
@@ -344,6 +351,7 @@ jobs:
             KCFLAGS="$CUSTOM_CFLAGS" \
             KBUILD_BUILD_USER=Neversleep9 \
             KBUILD_BUILD_HOST=localhost \
+            KBUILD_BUILD_TIMESTAMP="$TS" \
             LOCALVERSION= \
             Image.gz-dtb 2>&1 | tee build.log
           ccache -s | tee -a build.log
