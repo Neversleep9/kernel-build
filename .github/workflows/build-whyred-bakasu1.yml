@@ -323,6 +323,7 @@ jobs:
             -d DEBUG_ATOMIC_SLEEP -d DEBUG_PREEMPT \
             -d DEBUG_STACK_USAGE -d DEBUG_OBJECTS -d DEBUG_KMEMLEAK \
             -d DEBUG_PAGEALLOC -d PAGE_POISONING -d SLUB_DEBUG_ON -d DEBUG_VM
+          cfg -d SPOOF_KERNEL_VERSION
           make -C kernel O=out ARCH=arm64 CC=clang olddefconfig
           grep -qx 'CONFIG_KSU=y' kernel/out/.config
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
@@ -362,6 +363,7 @@ jobs:
         run: |
           cat kernel/out/include/config/kernel.release
           ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
+          grep UTS_VERSION kernel/out/include/generated/compile.h
           test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
 
       - name: Package AnyKernel3 zip
