@@ -51,6 +51,21 @@ jobs:
           repository: Neversleep9/android_kernel_xiaomi_sdm660_44
           ref: android-4.4-stable
           path: kernel
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Cherry-pick BBRv3
+        working-directory: kernel
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git remote add donor https://github.com/RanggaWbp/android_kernel_xiaomi_sdm660
+          git fetch -q --filter=blob:none donor
+          for c in 9f34aea77de 3e6816f0322 2fdeb940d94 08cb98d8985; do
+            git cherry-pick "$c"
+          done
+          test -f net/ipv4/tcp_bbr3.c
+          grep -n tcp_bbr3 net/ipv4/Makefile
 
       - name: Install build dependencies
         id: meta
