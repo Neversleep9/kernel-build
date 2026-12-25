@@ -38,6 +38,7 @@ env:
   TC_DIR: ${{ github.workspace }}/toolchain/aosp-clang
   AOSP_CLANG_REPO: Neebe3289/aosp-clang
   CUSTOM_CFLAGS: "-march=armv8-a -mno-outline"
+  SOURCE_DEV: '@user_why_red'
 
 jobs:
   build:
@@ -60,7 +61,6 @@ jobs:
             build-essential gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
             python3 python-is-python3 zip unzip ccache
           echo "name=San-Soda-Oldcam-Qti-whyred-$(TZ=Asia/Jakarta date +%d%m%Y)" >> "$GITHUB_OUTPUT"
-
       - name: Setup AOSP Clang
         id: aosp
         env:
@@ -86,7 +86,6 @@ jobs:
           "$TC_DIR/bin/clang" --version | tee /tmp/clang_version.txt
           grep -q '^Android' /tmp/clang_version.txt || { echo "::error::bukan AOSP clang"; exit 1; }
           echo "$TC_DIR/bin" >> "$GITHUB_PATH"
-
       - name: Cache ccache
         uses: actions/cache@v4
         with:
@@ -94,13 +93,11 @@ jobs:
           key: ccache44-${{ steps.aosp.outputs.name }}-${{ github.run_id }}
           restore-keys: |
             ccache44-${{ steps.aosp.outputs.name }}-
-
       - name: Setup ccache
         run: |
           echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
           CCACHE_DIR="$HOME/.ccache" ccache -M 5G
           CCACHE_DIR="$HOME/.ccache" ccache -z
-
       - name: Patch SUSFS (port 4.4)
         working-directory: kernel
         run: |
@@ -115,23 +112,19 @@ jobs:
               s = open(f).read()
               assert s.count(old) == 1, (f, old, s.count(old))
               open(f, 'w').write(s.replace(old, new))
-
           # 1. inotify fdinfo: this tree prints inotify_mark_user_mask and ignored_mask:0
           rej = open('fs/notify/fdinfo.c.rej').read()
           start = rej.index('+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT')
           block = '\n'.join(l[1:] for l in rej[start:].split('\n') if l.startswith('+')) + '\n'
           block = block.replace('ignored_mask:%x ",', 'ignored_mask:0 ",').replace('mask, mark->ignored_mask);', 'inotify_mark_user_mask(mark));')
           sub('fs/notify/fdinfo.c', '\tif (inode) {\n\t\tseq_printf(m, "inotify wd:', '\tif (inode) {\n' + block + '\t\tseq_printf(m, "inotify wd:')
-
           # 2. proc/base.c include
           sub('fs/proc/base.c', '#include <linux/posix-timers.h>\n', '#include <linux/posix-timers.h>\n#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n#include <linux/susfs_def.h>\n#endif\n')
-
           # 3. cmdline.c: this tree already prints a patched command line
           sub('fs/proc/cmdline.c', 'static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n', '''#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
           extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
           extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
           #endif
-
           static int cmdline_proc_show(struct seq_file *m, void *v)
           {
           #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
@@ -145,7 +138,6 @@ jobs:
           PY
           python3 /tmp/fix.py
           find . \( -name '*.rej' -o -name '*.orig' \) -delete
-
       - name: Pasang BakaSU v1.0.0
         working-directory: kernel
         run: |
@@ -155,7 +147,6 @@ jobs:
           if [ -d KernelSU ]; then
             test "$(git -C KernelSU rev-parse HEAD)" = "${BAKA_REF}"
           fi
-
       - name: Pasang hook SUSFS
         working-directory: kernel
         run: |
@@ -165,7 +156,6 @@ jobs:
           grep -q ksu_handle_stat fs/stat.c
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
-
       - name: Fix SUSFS SUS_MAP di proc_map_files_readdir
         working-directory: kernel
         run: |
@@ -173,7 +163,6 @@ jobs:
           import re
           f = 'fs/proc/base.c'
           s = open(f).read()
-
           # Pass 1 (hitung nr_files) harus melewati inode SUS_MAP juga,
           # sama seperti pass 2. Kalau tidak, flex_array punya slot kosong
           # (isi 0x6c) -> len = 0x6c6c6c6c -> kernel panic di proc_fill_cache.
@@ -194,17 +183,14 @@ jobs:
           )
           s, n = re.subn(pat, lambda m: new, s)
           assert n == 1, ('pass 1 proc_map_files_readdir tidak cocok', n)
-
           # Pengaman: pakai jumlah entri yang benar-benar terisi
           pat2 = (r'(if \(flex_array_put\(fa, i\+\+, &info, GFP_KERNEL\)\)\s*BUG\(\);\s*\})(\s*\}\s*up_read\(&mm->mmap_sem\);)')
           s, n = re.subn(pat2, lambda m: m.group(1) + '\n\t\tnr_files = i;' + m.group(2), s, count=1)
           assert n == 1, ('penutup pass 2 tidak cocok', n)
-
           open(f, 'w').write(s)
           PY
           python3 /tmp/fixmap.py
           git diff -- fs/proc/base.c > /tmp/debug-base.txt
-
       - name: Pasang NoMount v1.1.1 (port 4.4)
         working-directory: kernel
         run: |
@@ -217,12 +203,10 @@ jobs:
           cp /tmp/nomount/kernel/src/nomount.[ch] fs/
           cat > /tmp/nm44.py <<'PY'
           import re
-
           def edit(f, old, new, count=1):
               s = open(f).read()
               assert s.count(old) == count, (f, old, s.count(old))
               open(f, 'w').write(s.replace(old, new))
-
           # readdir.c: 4.4 belum punya iterate_shared.
           # FIX: filesystem proc (mis. /proc/<pid>/map_files) TIDAK boleh lewat
           # hook NoMount, karena bikin kernel panic di proc_fill_cache.
@@ -241,13 +225,11 @@ jobs:
           edit('fs/readdir.c', call, new_call)
           edit('fs/readdir.c', '#include <linux/syscalls.h>\n',
                '#include <linux/syscalls.h>\n#include <linux/magic.h>\n')
-
           f = 'fs/nomount.c'
           s = open(f).read()
           s = s.replace('full_name_hash(NULL, ', 'full_name_hash(')
           s = s.replace('in_compat_syscall()', 'is_compat_task()')
           s = s.replace('#include', '#include <linux/compat.h>\n#include', 1)
-
           # iterate_shared -> iterate (regex, tahan beda spasi/tab)
           pat1 = (r'if \(file->f_op->iterate_shared\)\s*'
                   r'return file->f_op->iterate_shared\(file, ctx\);\s*'
@@ -259,7 +241,6 @@ jobs:
           rep1 = 'if (file->f_op->iterate)\n\t\treturn file->f_op->iterate(file, ctx);\n\treturn -ENOTDIR;'
           s, n = re.subn(pat1, lambda m: rep1, s)
           assert n == 1, ('pola iterate_shared #1 tidak cocok', n)
-
           pat2 = (r'if \(file->f_op->iterate_shared\)\s*'
                   r'res = file->f_op->iterate_shared\(file, ctx\);\s*'
                   r'#if LINUX_VERSION_CODE[^\n]*\n\s*'
@@ -271,13 +252,11 @@ jobs:
           rep2 = 'if (file->f_op->iterate)\n\t\tres = file->f_op->iterate(file, ctx);\n\telse\n\t\treturn -ENOTDIR;'
           s, n = re.subn(pat2, lambda m: rep2, s)
           assert n == 1, ('pola iterate_shared #2 tidak cocok', n)
-
           open(f, 'w').write(s)
           PY
           python3 /tmp/nm44.py
           find . \( -name '*.rej' -o -name '*.orig' \) -delete
           grep -n "PROC_SUPER_MAGIC" fs/readdir.c
-
       - name: Patch charging versi CN
         working-directory: kernel
         run: |
@@ -298,7 +277,6 @@ jobs:
           sub(sm, r'Global hasn\'t smb1350 ragulator', 'Global/CN: smb1351 parallel dimatikan')
           PY
           python3 /tmp/cn.py
-
       - name: Configure whyred_defconfig
         env:
           LOCAL_VERSION: ${{ inputs.local_version }}
@@ -324,17 +302,21 @@ jobs:
             -d DEBUG_STACK_USAGE -d DEBUG_OBJECTS -d DEBUG_KMEMLEAK \
             -d DEBUG_PAGEALLOC -d PAGE_POISONING -d SLUB_DEBUG_ON -d DEBUG_VM
           cfg -d SPOOF_KERNEL_VERSION
+          # BBRv3: nama opsi dibaca dari Makefile
+          BBR_SYM=$(sed -n 's/^obj-\$(CONFIG_\([A-Z0-9_]*\)).*tcp_bbr3\.o.*/\1/p' kernel/net/ipv4/Makefile)
+          [ -n "$BBR_SYM" ] || { echo "::error::BBRv3 tidak ada di source"; exit 1; }
+          cfg -e TCP_CONG_ADVANCED -e "$BBR_SYM"
+          echo "BBR_SYM=$BBR_SYM" >> "$GITHUB_ENV"
           make -C kernel O=out ARCH=arm64 CC=clang olddefconfig
+          grep -qx "CONFIG_$BBR_SYM=y" kernel/out/.config
           grep -qx 'CONFIG_KSU=y' kernel/out/.config
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
           grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
-          grep -E "KSU|SUSFS|NOMOUNT|SYSVIPC|PID_NS|IPC_NS|DEVTMPFS" kernel/out/.config
-
+          grep -E "KSU|SUSFS|NOMOUNT|SYSVIPC|PID_NS|IPC_NS|DEVTMPFS|TCP_CONG" kernel/out/.config
       - name: Cek I/O scheduler
         run: |
           grep -E 'IOSCHED|DEFAULT_(CFQ|BFQ|DEADLINE|NOOP)' kernel/out/.config || true
           ls kernel/block/*iosched* kernel/block/bfq* 2>/dev/null || true
-
       - name: Build Image.gz-dtb
         id: build
         env:
@@ -358,14 +340,12 @@ jobs:
           ccache -s | tee -a build.log
           D=$(( $(date +%s) - START ))
           echo "duration=$((D / 60))m $((D % 60))s" >> "$GITHUB_OUTPUT"
-
       - name: Verify output
         run: |
           cat kernel/out/include/config/kernel.release
           ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
           grep UTS_VERSION kernel/out/include/generated/compile.h
           test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
-
       - name: Package AnyKernel3 zip
         id: zip
         run: |
@@ -399,7 +379,6 @@ jobs:
           (cd anykernel && zip -r9 "$ZIP" . -x '.git/*' '.github/*' README.md)
           unzip -tq "$ZIP"
           echo "path=$ZIP" >> "$GITHUB_OUTPUT"
-
       - name: Upload AnyKernel3 zip
         uses: actions/upload-artifact@v7
         with:
@@ -429,10 +408,12 @@ jobs:
             "Root: BakaSU (manager $MANAGER)" \
             "$(has KSU_SUSFS) SUSFS $SUSFS" \
             "$(has NOMOUNT) NoMount v1.1.1" \
+            "$(has $BBR_SYM) TCP BBRv3" \
             "$DS DroidSpace" \
             "" \
             "Build: $DURATION" \
-            "Dev: Neversleep9")
+            "Source dev: $SOURCE_DEV" \
+            "Build by: Neversleep9")
           RICH=$(jq -nc --arg info "$INFO" --arg sha "$(sha256sum "$ZIP" | cut -d' ' -f1)" \
             '{blocks: [
               {type: "document", document: {type: "document", media: "attach://zip"}},
@@ -450,7 +431,6 @@ jobs:
             -F zip=@"$ZIP" \
             "https://api.telegram.org/bot${TG_TOKEN}/sendRichMessage")
           [ "$HTTP" = 200 ] || { cat tg.json; echo "::error::kirim Telegram gagal ($HTTP)"; exit 1; }
-
       - name: Upload file lengkap
         if: ${{ inputs.artifact_scope == 'lengkap' }}
         uses: actions/upload-artifact@v4
@@ -460,7 +440,6 @@ jobs:
             kernel/out/arch/arm64/boot/Image.gz-dtb
             kernel/out/System.map
             kernel/out/vmlinux
-
       - name: Upload log
         if: always()
         uses: actions/upload-artifact@v4
