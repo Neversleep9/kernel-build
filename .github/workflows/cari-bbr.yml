@@ -1,12 +1,20 @@
-name: Cari commit BBRv3
+name: Tes cherry-pick BBRv3
 on: workflow_dispatch
 jobs:
-  cari:
+  tes:
     runs-on: ubuntu-24.04
     steps:
       - run: |
-          git clone --filter=blob:none --no-checkout --single-branch \
-            https://github.com/RanggaWbp/android_kernel_xiaomi_sdm660.git donor
-          git -C donor log --no-merges --date=short --format='%h %ad %s' \
-            -i -E --grep='bbr|plb|rate_sample|delivery|pacing|minmax|tcp' \
-            --since=2026-01-01 -- net include/net include/linux/tcp.h include/uapi lib
+          git clone --filter=blob:none -b android-4.4-stable \
+            https://github.com/Neversleep9/android_kernel_xiaomi_sdm660_44.git k
+          cd k
+          ls net/ipv4/tcp_bbr.c net/ipv4/tcp_rate.c lib/win_minmax.c 2>&1 || true
+          git config user.name tes
+          git config user.email tes@localhost
+          git remote add donor https://github.com/RanggaWbp/android_kernel_xiaomi_sdm660.git
+          git fetch --filter=blob:none donor
+          for c in 9f34aea77de 3e6816f0322 2fdeb940d94 08cb98d8985; do
+            echo "=== $c ==="
+            git cherry-pick -x "$c" || { git status --short | grep -E '^(U|.U|AA|DD)'; exit 1; }
+          done
+          echo "Semua bersih"
