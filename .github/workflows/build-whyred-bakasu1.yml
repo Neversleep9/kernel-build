@@ -66,6 +66,9 @@ jobs:
           done
           test -f net/ipv4/tcp_bbr3.c
           grep -n tcp_bbr3 net/ipv4/Makefile
+          # jadikan bbr3 default: baris default pertama yang dipakai Kconfig
+          sed -i '/^config DEFAULT_TCP_CONG/,/string/ s/^\(\s*\)string.*/&\n\1default "bbr3"/' net/ipv4/Kconfig
+          grep -q 'default "bbr3"' net/ipv4/Kconfig
 
       - name: Install build dependencies
         id: meta
@@ -324,6 +327,7 @@ jobs:
           echo "BBR_SYM=$BBR_SYM" >> "$GITHUB_ENV"
           make -C kernel O=out ARCH=arm64 CC=clang olddefconfig
           grep -qx "CONFIG_$BBR_SYM=y" kernel/out/.config
+          grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr3"' kernel/out/.config
           grep -qx 'CONFIG_KSU=y' kernel/out/.config
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
           grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
