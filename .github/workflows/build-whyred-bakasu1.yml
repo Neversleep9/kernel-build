@@ -213,8 +213,124 @@ jobs:
       - name: Patch SELinux hide
         working-directory: kernel
         run: |
-          bash "$GITHUB_WORKSPACE/patches-repo/patches/selinux_hide_expand.sh" .
-          bash "$GITHUB_WORKSPACE/patches-repo/patches/selinux_hide_expand.sh" --check .
+          FILE=$(find . -name selinux_hide_auto.c | head -1)
+          KBUILD="KernelSU/kernel/Kbuild"
+          test -f "$FILE"
+          test -f "$KBUILD"
+          sed -i 's/^KSU_COMMIT_SHA  := \$(KSU_COMMIT_SHA)-dirty$/KSU_COMMIT_SHA  := $(KSU_COMMIT_SHA)/' "$KBUILD"
+          grep -qx 'KSU_COMMIT_SHA  := $(KSU_COMMIT_SHA)' "$KBUILD"
+          python3 - "$FILE" <<'PY'
+          import sys
+          f = sys.argv[1]
+
+          def sub(old, new, count=1):
+              global s
+              n = s.count(old)
+              assert n == count, (old[:60], n)
+              s = s.replace(old, new, count)
+
+          s = open(f).read()
+
+          BLOCKED = '''static const char *const ksu_selinux_hide_blocked_contexts[] = {
+              "u:r:ksu:s0",
+              "u:object_r:ksu_file:s0",
+              "u:r:magisk:s0",
+              "u:object_r:magisk_file:s0",
+              "u:object_r:lsposed_file:s0",
+              "u:r:droidspacesd:s0",
+              "u:r:msd_app:s0",
+              "u:r:msd_daemon:s0",
+              "u:object_r:xposed_data:s0",
+              "u:r:adbroot:s0",
+              "u:object_r:xposed_file:s0",
+              "u:object_r:zygisk_file:s0",
+              "u:object_r:yukizygisk_file:s0",
+              "u:r:kp:s0",
+          };
+
+          static bool ksu_selinux_hide_blocked_context(const void *value, size_t size)
+          {
+              const char *context = (const char *)value;
+              size_t context_len, i;
+
+              if (!context || !size)
+                  return false;
+
+              context_len = strnlen(context, size);
+              for (i = 0; i < sizeof(ksu_selinux_hide_blocked_contexts) / sizeof(ksu_selinux_hide_blocked_contexts[0]); i++) {
+                  const char *blocked = ksu_selinux_hide_blocked_contexts[i];
+                  size_t blocked_len = strlen(blocked);
+
+                  if (context_len >= blocked_len && !memcmp(context, blocked, blocked_len) &&
+                      (context_len == blocked_len || context[blocked_len] == ':'))
+                      return true;
+              }
+              return false;
+          }
+
+          static bool ksu_selinux_hide_blocked_context_text(const char *text, size_t size)
+          {
+              size_t i;
+
+              if (!text || !size)
+                  return false;
+
+              for (i = 0; i < sizeof(ksu_selinux_hide_blocked_contexts) / sizeof(ksu_selinux_hide_blocked_contexts[0]); i++) {
+                  if (strnstr(text, ksu_selinux_hide_blocked_contexts[i], size))
+                      return true;
+              }
+              return false;
+          }
+
+          static ssize_t my_write_context'''
+
+          sub('// clang-format on\n\nstatic ssize_t my_write_context', '// clang-format on\n\n' + BLOCKED)
+
+          # ksu_handle_selinux_setprocattr: reject blocked contexts right after the
+          # normal "error" check, still inside the same if-block.
+          sub(
+          '''        error = security_context_to_sid_live(value, size, &sid);
+                  if (error) {
+                      return error;
+                  }
+              }
+
+              new = prepare_creds();''',
+          '''        error = security_context_to_sid_live(value, size, &sid);
+                  if (error) {
+                      return error;
+                  }
+                  if (ksu_selinux_hide_blocked_context(str, size)) {
+                      return -EINVAL;
+                  }
+              }
+
+              new = prepare_creds();'''
+          )
+
+          # ksu_handle_selinux_inode_setxattr: reject blocked contexts before the
+          # context is ever validated against the backup policy. This is the hook
+          # App Zygote's NETLINK_SELINUX socket setxattr probe reaches.
+          sub(
+          '''    // Keep native force parsing for callers with CAP_MAC_ADMIN
+              if (!cap_capable_fn || !cap_capable_fn(current_cred(), &init_user_ns, CAP_MAC_ADMIN, CAP_OPT_NOAUDIT))
+                  goto call_orig;
+
+              sbsec = ksu_selinux_superblock(inode->i_sb);''',
+          '''    // Keep native force parsing for callers with CAP_MAC_ADMIN
+              if (!cap_capable_fn || !cap_capable_fn(current_cred(), &init_user_ns, CAP_MAC_ADMIN, CAP_OPT_NOAUDIT))
+                  goto call_orig;
+
+              if (ksu_selinux_hide_blocked_context(value, size))
+                  return -EINVAL;
+
+              sbsec = ksu_selinux_superblock(inode->i_sb);'''
+          )
+
+          open(f, 'w').write(s)
+          print("patched:", f)
+          PY
+          grep -c ksu_selinux_hide_blocked_context "$FILE"
 
       - name: Fix SUSFS SUS_MAP di proc_map_files_readdir
         working-directory: kernel
