@@ -209,13 +209,7 @@ jobs:
           sed -n '360,400p' "$FILE"
           echo "=== sekitar inode_setxattr (460,530p) ==="
           sed -n '460,530p' "$FILE"
-          
-      - name: Debug write_context lanjutan
-        working-directory: kernel
-        run: |
-          FILE=$(find . -name selinux_hide_auto.c | head -1)
-          sed -n '230,280p' "$FILE"
-      
+
       - name: Patch SELinux hide
         working-directory: kernel
         run: |
@@ -291,6 +285,52 @@ jobs:
           static ssize_t my_write_context'''
 
           sub('// clang-format on\n\nstatic ssize_t my_write_context', '// clang-format on\n\n' + BLOCKED)
+
+          # my_write_context: /sys/fs/selinux/context lets any caller validate and
+          # canonicalize a context string, which is how "u:r:adbroot:s0" kept coming
+          # back as a recognized (valid) context even though attr/current already
+          # rejects it. Block it before the context-to-sid lookup, for every kernel
+          # version branch below.
+          sub(
+          '''    length =
+                  ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
+              if (length)
+                  goto out;
+
+          #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)''',
+          '''    length =
+                  ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
+              if (length)
+                  goto out;
+
+              length = -EINVAL;
+              if (ksu_selinux_hide_blocked_context_text(buf, size))
+                  goto out;
+
+          #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)'''
+          )
+
+          # my_write_access: /sys/fs/selinux/access checks scontext/tcontext access.
+          # Block any blocked context string in the raw request before it is parsed,
+          # so a blocked context can't be probed through this node either.
+          sub(
+          '''    length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
+              if (length)
+                  goto out;
+
+              length = -ENOMEM;
+              scon = kzalloc(size + 1, GFP_KERNEL);''',
+          '''    length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
+              if (length)
+                  goto out;
+
+              length = -EINVAL;
+              if (ksu_selinux_hide_blocked_context_text(buf, size))
+                  goto out;
+
+              length = -ENOMEM;
+              scon = kzalloc(size + 1, GFP_KERNEL);'''
+          )
 
           # ksu_handle_selinux_setprocattr: reject blocked contexts right after the
           # normal "error" check, still inside the same if-block.
