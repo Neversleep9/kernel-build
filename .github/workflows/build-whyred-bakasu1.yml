@@ -169,14 +169,14 @@ jobs:
           python3 /tmp/fix.py
           find . \( -name '*.rej' -o -name '*.orig' \) -delete
 
-      - name: Pasang BakaSU v1.0.0
+      - name: Pasang BakaSU (main)
         working-directory: kernel
         run: |
-          BAKA_REF=5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac   # tag v1.0.0
+          BAKA_REF=main
           curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKA_REF}/kernel/setup.sh" -o /tmp/ksu-setup.sh
           sh /tmp/ksu-setup.sh "${BAKA_REF}" 2>&1 | tee /tmp/debug-bakasu.txt
           if [ -d KernelSU ]; then
-            test "$(git -C KernelSU rev-parse HEAD)" = "${BAKA_REF}"
+            echo "BakaSU HEAD: $(git -C KernelSU rev-parse HEAD)"
           fi
 
       - name: Pasang hook SUSFS
