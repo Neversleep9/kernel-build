@@ -209,7 +209,13 @@ jobs:
           sed -n '360,400p' "$FILE"
           echo "=== sekitar inode_setxattr (460,530p) ==="
           sed -n '460,530p' "$FILE"
-
+          
+      - name: Debug write_context lanjutan
+        working-directory: kernel
+        run: |
+          FILE=$(find . -name selinux_hide_auto.c | head -1)
+          sed -n '230,280p' "$FILE"
+      
       - name: Patch SELinux hide
         working-directory: kernel
         run: |
