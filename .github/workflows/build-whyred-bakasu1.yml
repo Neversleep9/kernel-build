@@ -54,6 +54,11 @@ jobs:
           fetch-depth: 0
           filter: blob:none
 
+      - name: Checkout patches
+        uses: actions/checkout@v4
+        with:
+          path: patches-repo
+
       - name: Cherry-pick BBRv3
         working-directory: kernel
         run: |
@@ -183,6 +188,12 @@ jobs:
           grep -q ksu_handle_stat fs/stat.c
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
+
+      - name: Patch SELinux hide
+        working-directory: kernel
+        run: |
+          bash "$GITHUB_WORKSPACE/patches-repo/patches/selinux_hide_expand.sh" .
+          bash "$GITHUB_WORKSPACE/patches-repo/patches/selinux_hide_expand.sh" --check .
 
       - name: Fix SUSFS SUS_MAP di proc_map_files_readdir
         working-directory: kernel
