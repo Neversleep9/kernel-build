@@ -205,6 +205,10 @@ jobs:
           grep -n "ksu_handle_selinux_inode_setxattr" "$FILE"
           echo "=== kernel/Kbuild dirty line ==="
           grep -n "KSU_COMMIT_SHA" KernelSU/kernel/Kbuild 2>/dev/null || grep -rn "KSU_COMMIT_SHA" . --include=Kbuild
+          echo "=== sekitar setprocattr (360-400) ==="
+          sed -n '360,400p' "$FILE"
+          echo "=== sekitar inode_setxattr (460,530p) ==="
+          sed -n '460,530p' "$FILE"
 
       - name: Patch SELinux hide
         working-directory: kernel
