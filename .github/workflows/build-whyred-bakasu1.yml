@@ -189,6 +189,23 @@ jobs:
           grep -q ksu_handle_sys_reboot kernel/reboot.c
           grep -q ksu_handle_setresuid kernel/sys.c
 
+      - name: Debug SELinux hide
+        working-directory: kernel
+        run: |
+          FILE=$(find . -name selinux_hide_auto.c | head -1)
+          echo "FILE=$FILE"
+          echo "=== 185-230 (my_write_context area) ==="
+          sed -n '185,230p' "$FILE"
+          echo "=== my_write_access ==="
+          grep -n "static ssize_t my_write_access" "$FILE"
+          sed -n "$(grep -n 'static ssize_t my_write_access' "$FILE" | head -1 | cut -d: -f1),+20p" "$FILE"
+          echo "=== ksu_handle_selinux_setprocattr ==="
+          grep -n "ksu_handle_selinux_setprocattr" "$FILE"
+          echo "=== ksu_handle_selinux_inode_setxattr ==="
+          grep -n "ksu_handle_selinux_inode_setxattr" "$FILE"
+          echo "=== kernel/Kbuild dirty line ==="
+          grep -n "KSU_COMMIT_SHA" KernelSU/kernel/Kbuild 2>/dev/null || grep -rn "KSU_COMMIT_SHA" . --include=Kbuild
+
       - name: Patch SELinux hide
         working-directory: kernel
         run: |
