@@ -542,11 +542,16 @@ jobs:
           cfg -e TCP_CONG_ADVANCED -e "$BBR_SYM"
           # qdisc fq sebagai default
           cfg -e NET_SCHED -e NET_SCH_FQ -e NET_SCH_DEFAULT -e DEFAULT_FQ
+          # SSG I/O scheduler sebagai default
+          cfg -e IOSCHED_SSG -e DEFAULT_SSG -d DEFAULT_CFQ -d DEFAULT_BFQ -d DEFAULT_DEADLINE -d DEFAULT_NOOP -d DEFAULT_SIO -d DEFAULT_FIOPS
           echo "BBR_SYM=$BBR_SYM" >> "$GITHUB_ENV"
           make -C kernel O=out ARCH=arm64 CC=clang olddefconfig
           grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr3"' kernel/out/.config
           grep -qx 'CONFIG_NET_SCH_FQ=y' kernel/out/.config
           grep -qx "CONFIG_$BBR_SYM=y" kernel/out/.config
+          grep -qx 'CONFIG_IOSCHED_SSG=y' kernel/out/.config
+          grep -qx 'CONFIG_DEFAULT_SSG=y' kernel/out/.config
+          grep -qx 'CONFIG_DEFAULT_IOSCHED="ssg"' kernel/out/.config
           grep -E 'TCP_CONG|DEFAULT_NET_SCH|NET_SCH_FQ' kernel/out/.config
           grep -qx 'CONFIG_KSU=y' kernel/out/.config
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
@@ -555,7 +560,7 @@ jobs:
 
       - name: Cek I/O scheduler
         run: |
-          grep -E 'IOSCHED|DEFAULT_(CFQ|BFQ|DEADLINE|NOOP)' kernel/out/.config || true
+          grep -E 'IOSCHED|DEFAULT_(CFQ|BFQ|DEADLINE|NOOP|SSG|SIO|FIOPS)' kernel/out/.config || true
           ls kernel/block/*iosched* kernel/block/bfq* 2>/dev/null || true
 
       - name: Build Image.gz-dtb
@@ -653,6 +658,7 @@ jobs:
             "$(has KSU_SUSFS) SUSFS $SUSFS" \
             "$(has NOMOUNT) NoMount v1.1.1" \
             "$(has $BBR_SYM) TCP BBRv3" \
+            "$(has DEFAULT_SSG) I/O SSG" \
             "$DS DroidSpace" \
             "" \
             "Build: $DURATION" \
