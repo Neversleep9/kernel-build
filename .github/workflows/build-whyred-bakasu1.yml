@@ -74,6 +74,16 @@ jobs:
           sed -i '/^config DEFAULT_TCP_CONG/,/string/ s/^\(\s*\)string.*/&\n\1default "bbr3"/' net/ipv4/Kconfig
           grep -q 'default "bbr3"' net/ipv4/Kconfig
 
+      - name: Patch BBRv3 pacing
+        working-directory: kernel
+        run: |
+          for p in 0001-bbr3-pacing.patch 0002-fix-pacing-hardirq-sch_fq.patch; do
+            git apply --verbose "$GITHUB_WORKSPACE/patches-repo/patches/$p"
+          done
+          # pastikan kick pacing lewat tasklet, bukan kirim langsung dari hard IRQ
+          grep -q "timer's sk_wmem_alloc reference" net/ipv4/tcp_output.c
+          grep -q 'sk_fullsock(skb->sk)' net/sched/sch_fq.c
+
       - name: Install build dependencies
         id: meta
         run: |
