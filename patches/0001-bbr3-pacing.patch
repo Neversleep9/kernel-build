@@ -1,0 +1,261 @@
+From bf6c5024070247388bf62efcfff48568179ff1e7 Mon Sep 17 00:00:00 2001
+From: Antigravity <noreply@github.com>
+Date: Tue, 29 Dec 2026 15:33:57 +0000
+Subject: [PATCH] net: tcp: fix BBRv3 pacing, initial rate, uncloned rate
+ sample, and lost wrap
+
+---
+ include/linux/tcp.h   |  1 +
+ include/net/sock.h    |  7 +++++
+ include/net/tcp.h     |  9 ++++++
+ net/core/sock.c       |  1 +
+ net/ipv4/tcp_bbr3.c   |  4 +--
+ net/ipv4/tcp_output.c | 70 ++++++++++++++++++++++++++++++++++++++-----
+ net/ipv4/tcp_rate.c   |  2 +-
+ net/ipv4/tcp_timer.c  |  3 ++
+ net/sched/sch_fq.c    |  2 ++
+ 9 files changed, 89 insertions(+), 10 deletions(-)
+
+diff --git a/include/linux/tcp.h b/include/linux/tcp.h
+index b903fe3b7c7..6c64645aeae 100644
+--- a/include/linux/tcp.h
++++ b/include/linux/tcp.h
+@@ -365,6 +365,7 @@ struct tcp_sock {
+ 	 */
+ 	struct request_sock *fastopen_rsk;
+ 	u32	*saved_syn;
++	struct hrtimer	pacing_timer;
+ };
+ 
+ enum tsq_flags {
+diff --git a/include/net/sock.h b/include/net/sock.h
+index 87624701cd9..350229e8aaf 100644
+--- a/include/net/sock.h
++++ b/include/net/sock.h
+@@ -321,6 +321,12 @@ struct cg_proto;
+   *	@sk_owner: reference to the real owner of the socket that calls
+   *		   sock_lock_init_class_and_name().
+   */
++enum sk_pacing {
++	SK_PACING_NONE		= 0,
++	SK_PACING_NEEDED	= 1,
++	SK_PACING_FQ		= 2,
++};
++
+ struct sock {
+ 	/*
+ 	 * Now struct inet_timewait_sock also uses sock_common, so please just
+@@ -413,6 +419,7 @@ struct sock {
+ 	gfp_t			sk_allocation;
+ 	u32			sk_pacing_rate; /* bytes per second */
+ 	u32			sk_max_pacing_rate;
++	u32			sk_pacing_status; /* see enum sk_pacing */
+ 	netdev_features_t	sk_route_caps;
+ 	netdev_features_t	sk_route_nocaps;
+ 	int			sk_gso_type;
+diff --git a/include/net/tcp.h b/include/net/tcp.h
+index 448cb035f7a..375bdac668f 100644
+--- a/include/net/tcp.h
++++ b/include/net/tcp.h
+@@ -622,8 +622,17 @@ void tcp_skb_mark_lost_uncond_verify(struct tcp_sock *tp, struct sk_buff *skb);
+ 
+ /* tcp_timer.c */
+ void tcp_init_xmit_timers(struct sock *);
++enum hrtimer_restart tcp_pace_kick(struct hrtimer *timer);
++
++static inline bool tcp_needs_internal_pacing(const struct sock *sk)
++{
++	return smp_load_acquire(&sk->sk_pacing_status) == SK_PACING_NEEDED;
++}
++
+ static inline void tcp_clear_xmit_timers(struct sock *sk)
+ {
++	if (hrtimer_try_to_cancel(&tcp_sk(sk)->pacing_timer) == 1)
++		__sock_put(sk);
+ 	inet_csk_clear_xmit_timers(sk);
+ }
+ 
+diff --git a/net/core/sock.c b/net/core/sock.c
+index f452e906e48..9321e0e8407 100644
+--- a/net/core/sock.c
++++ b/net/core/sock.c
+@@ -2529,6 +2529,7 @@ void sock_init_data(struct socket *sock, struct sock *sk)
+ 
+ 	sk->sk_max_pacing_rate = ~0U;
+ 	sk->sk_pacing_rate = ~0U;
++	sk->sk_pacing_status = SK_PACING_NONE;
+ 	sk->sk_incoming_cpu = -1;
+ 	/*
+ 	 * Before updating sk_refcnt, we must commit prior changes to memory
+diff --git a/net/ipv4/tcp_bbr3.c b/net/ipv4/tcp_bbr3.c
+index 429c9cdfe91..6028bac49f8 100644
+--- a/net/ipv4/tcp_bbr3.c
++++ b/net/ipv4/tcp_bbr3.c
+@@ -2058,7 +2058,7 @@ static void bbr3_init(struct sock *sk)
+ 	bbr->prior_rcv_nxt = tp->rcv_nxt;
+ 	bbr->try_fast_path = 0;
+ 
+-	sk->sk_pacing_rate = bbr_bw_to_pacing_rate(sk, bbr_bw(sk), BBR_UNIT);
++	cmpxchg(&sk->sk_pacing_status, SK_PACING_NONE, SK_PACING_NEEDED);
+ 
+ 	/* Start sampling ECN mark rate after first full flight is ACKed: */
+ 	bbr->loss_round_delivered = tp->delivered + 1;
+@@ -2141,7 +2141,7 @@ static void bbr3_skb_marked_lost(struct sock *sk,
+ 	 * then see if the loss rate went too high, and if so at which packet.
+ 	 */
+ 	rs.tx_in_flight = scb->tx.in_flight;
+-	rs.lost = tp->lost - scb->tx.lost;
++	rs.lost = (tp->lost - scb->tx.lost) & 0xFFF;
+ 	rs.is_app_limited = scb->tx.is_app_limited;
+ 	if (bbr_is_inflight_too_high(sk, &rs)) {
+ 		rs.tx_in_flight = bbr_inflight_hi_from_lost_skb(sk, &rs, skb);
+diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
+index 16ad2f320ac..a697e4e2e91 100644
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -1040,11 +1040,11 @@ static int __tcp_transmit_skb(struct sock *sk, struct sk_buff *skb,
+ 
+ 	if (likely(err <= 0)) {
+ 		/* Rate-sample state must be recorded after IP has used skb->cb,
+-		 * otherwise the memset above wipes it.  The original 4.4
+-		 * backport called this before the memset, so every sample was
+-		 * invalid and BBR never learned a bandwidth.
++		 * otherwise the memset above wipes it.  Only valid when
++		 * clone_it != 0 so oskb is still owned by sk_write_queue.
+ 		 */
+-		tcp_rate_skb_sent(sk, oskb);
++		if (clone_it)
++			tcp_rate_skb_sent(sk, oskb);
+ 		return err;
+ 	}
+ 
+@@ -2108,6 +2108,57 @@ static int tcp_mtu_probe(struct sock *sk)
+  * Returns true, if no segments are in flight and we have queued segments,
+  * but cannot send anything now because of SWS or another problem.
+  */
++enum hrtimer_restart tcp_pace_kick(struct hrtimer *timer)
++{
++	struct tcp_sock *tp = container_of(timer, struct tcp_sock, pacing_timer);
++	struct sock *sk = (struct sock *)tp;
++
++	bh_lock_sock(sk);
++	if (!sock_owned_by_user(sk)) {
++		tcp_tsq_handler(sk);
++	} else {
++		/* defer the work to tcp_release_cb() */
++		set_bit(TCP_TSQ_DEFERRED, &tp->tsq_flags);
++	}
++	bh_unlock_sock(sk);
++	sock_put(sk);
++
++	return HRTIMER_NORESTART;
++}
++
++static void tcp_internal_pacing(struct sock *sk, const struct sk_buff *skb)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	u64 len_ns;
++	u32 rate;
++
++	if (!tcp_needs_internal_pacing(sk))
++		return;
++	rate = READ_ONCE(sk->sk_pacing_rate);
++	if (!rate || rate == ~0U)
++		return;
++
++	len_ns = (u64)skb->len * NSEC_PER_SEC;
++	do_div(len_ns, rate);
++	if (unlikely(len_ns > NSEC_PER_SEC))
++		len_ns = NSEC_PER_SEC;
++	if (!len_ns)
++		return;
++
++	if (!hrtimer_active(&tp->pacing_timer)) {
++		sock_hold(sk);
++		hrtimer_start(&tp->pacing_timer,
++			      ktime_add_ns(ktime_get(), len_ns),
++			      HRTIMER_MODE_ABS_PINNED);
++	}
++}
++
++static bool tcp_pacing_check(const struct sock *sk)
++{
++	return tcp_needs_internal_pacing(sk) &&
++	       hrtimer_active(&tcp_sk(sk)->pacing_timer);
++}
++
+ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
+ 			   int push_one, gfp_t gfp)
+ {
+@@ -2135,15 +2186,18 @@ static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
+ 	while ((skb = tcp_send_head(sk))) {
+ 		unsigned int limit;
+ 
+-		tso_segs = tcp_init_tso_segs(skb, mss_now);
+-		BUG_ON(!tso_segs);
+-
+ 		if (unlikely(tp->repair) && tp->repair_queue == TCP_SEND_QUEUE) {
+ 			/* "skb_mstamp" is used as a start point for the retransmit timer */
+ 			skb_mstamp_get(&skb->skb_mstamp);
+ 			goto repair; /* Skip network transmission */
+ 		}
+ 
++		if (tcp_pacing_check(sk))
++			break;
++
++		tso_segs = tcp_init_tso_segs(skb, mss_now);
++		BUG_ON(!tso_segs);
++
+ 		cwnd_quota = tcp_cwnd_test(tp, skb);
+ 		if (!cwnd_quota) {
+ 			if (push_one == 2)
+@@ -2226,6 +2280,8 @@ repair:
+ 
+ 		if (push_one)
+ 			break;
++
++		tcp_internal_pacing(sk, skb);
+ 	}
+ 
+ 	is_cwnd_limited |= (tcp_packets_in_flight(tp) >= tp->snd_cwnd);
+diff --git a/net/ipv4/tcp_rate.c b/net/ipv4/tcp_rate.c
+index e1110b8a79c..3b5ac833821 100644
+--- a/net/ipv4/tcp_rate.c
++++ b/net/ipv4/tcp_rate.c
+@@ -161,7 +161,7 @@ void tcp_rate_gen(struct sock *sk, u32 delivered, u32 lost,
+ 		return;
+ 	}
+ 	rs->delivered   = tp->delivered - rs->prior_delivered;
+-	rs->lost        = tp->lost - rs->prior_lost;
++	rs->lost        = (tp->lost - rs->prior_lost) & 0xFFF;
+ 
+ 	rs->delivered_ce = tp->delivered_ce - rs->prior_delivered_ce;
+ 	/* delivered_ce occupies less than 32 bits in the skb control block */
+diff --git a/net/ipv4/tcp_timer.c b/net/ipv4/tcp_timer.c
+index 4d2d685b2d0..9a5f05778f2 100644
+--- a/net/ipv4/tcp_timer.c
++++ b/net/ipv4/tcp_timer.c
+@@ -713,4 +713,7 @@ void tcp_init_xmit_timers(struct sock *sk)
+ {
+ 	inet_csk_init_xmit_timers(sk, &tcp_write_timer, &tcp_delack_timer,
+ 				  &tcp_keepalive_timer);
++	hrtimer_init(&tcp_sk(sk)->pacing_timer, CLOCK_MONOTONIC,
++		     HRTIMER_MODE_ABS_PINNED);
++	tcp_sk(sk)->pacing_timer.function = tcp_pace_kick;
+ }
+diff --git a/net/sched/sch_fq.c b/net/sched/sch_fq.c
+index eb814ffc090..b2e0d3bbcc3 100644
+--- a/net/sched/sch_fq.c
++++ b/net/sched/sch_fq.c
+@@ -414,6 +414,8 @@ static int fq_enqueue(struct sk_buff *skb, struct Qdisc *sch)
+ 	if (unlikely(f == &q->internal)) {
+ 		q->stat_internal_packets++;
+ 	}
++	if (skb->sk && skb->sk->sk_pacing_status != SK_PACING_FQ)
++		smp_store_release(&skb->sk->sk_pacing_status, SK_PACING_FQ);
+ 	sch->q.qlen++;
+ 
+ 	return NET_XMIT_SUCCESS;
+-- 
+2.56.1
+

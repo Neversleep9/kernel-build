@@ -1,0 +1,109 @@
+From c4c724f4333cae2374273f6a8a99c2c79a554f77 Mon Sep 17 00:00:00 2001
+From: t <t@t>
+Date: Tue, 29 Dec 2026 22:43:50 +0700
+Subject: [PATCH] net: tcp: defer pacing kick to TSQ tasklet, fix sch_fq
+ request sock write
+
+---
+ include/net/tcp.h     |  2 +-
+ net/ipv4/tcp_output.c | 29 +++++++++++++++++++----------
+ net/sched/sch_fq.c    |  3 ++-
+ 3 files changed, 22 insertions(+), 12 deletions(-)
+
+diff --git a/include/net/tcp.h b/include/net/tcp.h
+index 375bdac66..c2b4b7d60 100644
+--- a/include/net/tcp.h
++++ b/include/net/tcp.h
+@@ -632,7 +632,7 @@ static inline bool tcp_needs_internal_pacing(const struct sock *sk)
+ static inline void tcp_clear_xmit_timers(struct sock *sk)
+ {
+ 	if (hrtimer_try_to_cancel(&tcp_sk(sk)->pacing_timer) == 1)
+-		__sock_put(sk);
++		sk_free(sk);
+ 	inet_csk_clear_xmit_timers(sk);
+ }
+ 
+diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
+index a697e4e2e..06877a4e7 100644
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -774,6 +774,8 @@ static void tcp_tasklet_func(unsigned long data)
+ 		list_del(&tp->tsq_node);
+ 
+ 		sk = (struct sock *)tp;
++		smp_mb__before_atomic();
++		clear_bit(TSQ_QUEUED, &tp->tsq_flags);
+ 		bh_lock_sock(sk);
+ 
+ 		if (!sock_owned_by_user(sk)) {
+@@ -784,7 +786,6 @@ static void tcp_tasklet_func(unsigned long data)
+ 		}
+ 		bh_unlock_sock(sk);
+ 
+-		clear_bit(TSQ_QUEUED, &tp->tsq_flags);
+ 		sk_free(sk);
+ 	}
+ }
+@@ -2108,20 +2109,28 @@ static int tcp_mtu_probe(struct sock *sk)
+  * Returns true, if no segments are in flight and we have queued segments,
+  * but cannot send anything now because of SWS or another problem.
+  */
++/* Runs in hard IRQ context: never lock the socket or transmit here,
++ * only hand the socket over to the TSQ tasklet.
++ */
+ enum hrtimer_restart tcp_pace_kick(struct hrtimer *timer)
+ {
+ 	struct tcp_sock *tp = container_of(timer, struct tcp_sock, pacing_timer);
+ 	struct sock *sk = (struct sock *)tp;
++	struct tsq_tasklet *tsq;
++	unsigned long flags;
+ 
+-	bh_lock_sock(sk);
+-	if (!sock_owned_by_user(sk)) {
+-		tcp_tsq_handler(sk);
+-	} else {
+-		/* defer the work to tcp_release_cb() */
+-		set_bit(TCP_TSQ_DEFERRED, &tp->tsq_flags);
++	if (test_and_set_bit(TSQ_QUEUED, &tp->tsq_flags)) {
++		/* already queued, drop the timer's reference */
++		sk_free(sk);
++		return HRTIMER_NORESTART;
+ 	}
+-	bh_unlock_sock(sk);
+-	sock_put(sk);
++
++	/* the timer's sk_wmem_alloc reference now belongs to the tasklet */
++	local_irq_save(flags);
++	tsq = this_cpu_ptr(&tsq_tasklet);
++	list_add(&tp->tsq_node, &tsq->head);
++	tasklet_schedule(&tsq->tasklet);
++	local_irq_restore(flags);
+ 
+ 	return HRTIMER_NORESTART;
+ }
+@@ -2146,7 +2155,7 @@ static void tcp_internal_pacing(struct sock *sk, const struct sk_buff *skb)
+ 		return;
+ 
+ 	if (!hrtimer_active(&tp->pacing_timer)) {
+-		sock_hold(sk);
++		atomic_inc(&sk->sk_wmem_alloc);
+ 		hrtimer_start(&tp->pacing_timer,
+ 			      ktime_add_ns(ktime_get(), len_ns),
+ 			      HRTIMER_MODE_ABS_PINNED);
+diff --git a/net/sched/sch_fq.c b/net/sched/sch_fq.c
+index b2e0d3bbc..c1ec2af73 100644
+--- a/net/sched/sch_fq.c
++++ b/net/sched/sch_fq.c
+@@ -414,7 +414,8 @@ static int fq_enqueue(struct sk_buff *skb, struct Qdisc *sch)
+ 	if (unlikely(f == &q->internal)) {
+ 		q->stat_internal_packets++;
+ 	}
+-	if (skb->sk && skb->sk->sk_pacing_status != SK_PACING_FQ)
++	if (skb->sk && sk_fullsock(skb->sk) &&
++	    skb->sk->sk_pacing_status != SK_PACING_FQ)
+ 		smp_store_release(&skb->sk->sk_pacing_status, SK_PACING_FQ);
+ 	sch->q.qlen++;
+ 
+-- 
+2.43.0
+
