@@ -427,78 +427,13 @@ jobs:
           python3 /tmp/fixmap.py
           git diff -- fs/proc/base.c > /tmp/debug-base.txt
 
-      - name: Pasang NoMount v1.1.1 (port 4.4)
+      - name: Pasang NoMount v2.4.1 (port 4.4)
         working-directory: kernel
         run: |
-          git clone --depth=1 -b v1.1.1 https://github.com/maxsteeel/nomount /tmp/nomount
-          test "$(git -C /tmp/nomount rev-parse HEAD)" = "ec13c264c55c6c3ef7841a5961386ccb5917c1e1"
-          # 1 bagian readdir.c memang gagal di 4.4, diperbaiki di bawah
-          patch -p1 < /tmp/nomount/kernel/patches/nomount_4.9_kernel_integration.patch || true
-          test "$(find . -name '*.rej' | wc -l)" -eq 1
-          test -f fs/readdir.c.rej
-          cp /tmp/nomount/kernel/src/nomount.[ch] fs/
-          cat > /tmp/nm44.py <<'PY'
-          import re
-
-          def edit(f, old, new, count=1):
-              s = open(f).read()
-              assert s.count(old) == count, (f, old, s.count(old))
-              open(f, 'w').write(s.replace(old, new))
-
-          # readdir.c: 4.4 belum punya iterate_shared.
-          # FIX: filesystem proc (mis. /proc/<pid>/map_files) TIDAK boleh lewat
-          # hook NoMount, karena bikin kernel panic di proc_fill_cache.
-          call = '\t\tres = file->f_op->iterate(file, ctx);\n\t\tfile->f_pos = ctx->pos;'
-          new_call = (
-              '#ifdef CONFIG_NOMOUNT\n'
-              '\t\tif (file->f_path.dentry->d_sb->s_magic == PROC_SUPER_MAGIC)\n'
-              '\t\t\tres = file->f_op->iterate(file, ctx);\n'
-              '\t\telse\n'
-              '\t\t\tres = nomount_handle_iterate_dir(file, ctx);\n'
-              '#else\n'
-              '\t\tres = file->f_op->iterate(file, ctx);\n'
-              '#endif\n'
-              '\t\tfile->f_pos = ctx->pos;'
-          )
-          edit('fs/readdir.c', call, new_call)
-          edit('fs/readdir.c', '#include <linux/syscalls.h>\n',
-               '#include <linux/syscalls.h>\n#include <linux/magic.h>\n')
-
-          f = 'fs/nomount.c'
-          s = open(f).read()
-          s = s.replace('full_name_hash(NULL, ', 'full_name_hash(')
-          s = s.replace('in_compat_syscall()', 'is_compat_task()')
-          s = s.replace('#include', '#include <linux/compat.h>\n#include', 1)
-
-          # iterate_shared -> iterate (regex, tahan beda spasi/tab)
-          pat1 = (r'if \(file->f_op->iterate_shared\)\s*'
-                  r'return file->f_op->iterate_shared\(file, ctx\);\s*'
-                  r'#if LINUX_VERSION_CODE[^\n]*\n\s*'
-                  r'else if \(file->f_op->iterate\)\s*'
-                  r'return file->f_op->iterate\(file, ctx\);\s*'
-                  r'#endif\s*'
-                  r'return -ENOTDIR;')
-          rep1 = 'if (file->f_op->iterate)\n\t\treturn file->f_op->iterate(file, ctx);\n\treturn -ENOTDIR;'
-          s, n = re.subn(pat1, lambda m: rep1, s)
-          assert n == 1, ('pola iterate_shared #1 tidak cocok', n)
-
-          pat2 = (r'if \(file->f_op->iterate_shared\)\s*'
-                  r'res = file->f_op->iterate_shared\(file, ctx\);\s*'
-                  r'#if LINUX_VERSION_CODE[^\n]*\n\s*'
-                  r'else if \(file->f_op->iterate\)\s*'
-                  r'return file->f_op->iterate\(file, ctx\);\s*'
-                  r'#endif\s*'
-                  r'else\s*'
-                  r'return -ENOTDIR;')
-          rep2 = 'if (file->f_op->iterate)\n\t\tres = file->f_op->iterate(file, ctx);\n\telse\n\t\treturn -ENOTDIR;'
-          s, n = re.subn(pat2, lambda m: rep2, s)
-          assert n == 1, ('pola iterate_shared #2 tidak cocok', n)
-
-          open(f, 'w').write(s)
-          PY
-          python3 /tmp/nm44.py
-          find . \( -name '*.rej' -o -name '*.orig' \) -delete
-          grep -n "PROC_SUPER_MAGIC" fs/readdir.c
+          git apply --verbose "$GITHUB_WORKSPACE/patches-repo/patches/nomount-2.4.1-kernel44.patch"
+          sed -i '/^endmenu/i source "fs/nomount/Kconfig"' fs/Kconfig
+          echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> fs/Makefile
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig
 
       - name: Patch charging versi CN
         working-directory: kernel
@@ -666,7 +601,7 @@ jobs:
             "" \
             "Root: BakaSU (manager $MANAGER)" \
             "$(has KSU_SUSFS) SUSFS $SUSFS" \
-            "$(has NOMOUNT) NoMount v1.1.1" \
+            "$(has NOMOUNT) NoMount v2.4.1" \
             "$(has $BBR_SYM) TCP BBRv3" \
             "$(has DEFAULT_SSG) I/O SSG" \
             "$DS DroidSpace" \
