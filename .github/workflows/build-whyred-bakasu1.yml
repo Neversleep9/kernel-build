@@ -229,6 +229,25 @@ jobs:
           # buang backup supaya tree KernelSU tetap bersih
           find KernelSU -name '*.selinux_hide.bak' -delete
 
+      - name: Sembunyikan system_server execmem
+        working-directory: kernel
+        run: |
+          cat > /tmp/execmem.py <<'PY'
+          f = 'KernelSU/kernel/feature/selinux_hide/selinux_hide_auto.c'
+          s = open(f).read()
+          anchor = '    avd.seqno = 1;\n'
+          assert s.count(anchor) == 1, ('anchor tidak cocok', s.count(anchor))
+          guard = (
+              '    /* jawab ke app: system_server tidak punya execmem (class process = 2, bit 25) */\n'
+              '    if (tclass == 2 && !strcmp(scon, "u:r:system_server:s0") &&\n'
+              '        !strcmp(tcon, "u:r:system_server:s0"))\n'
+              '        avd.allowed &= ~0x02000000U;\n'
+          )
+          open(f, 'w').write(s.replace(anchor, anchor + guard))
+          PY
+          python3 /tmp/execmem.py
+          grep -q '0x02000000U' KernelSU/kernel/feature/selinux_hide/selinux_hide_auto.c
+
       - name: Fix SUSFS SUS_MAP di proc_map_files_readdir
         working-directory: kernel
         run: |
