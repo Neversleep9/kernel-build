@@ -188,7 +188,7 @@ jobs:
       - name: Pasang BakaSU (main)
         working-directory: kernel
         run: |
-          BAKA_REF=main
+          BAKA_REF=03e4cd9992732c5fe2029e7990e79ea8abd365d7
           curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKA_REF}/kernel/setup.sh" -o /tmp/ksu-setup.sh
           sh /tmp/ksu-setup.sh "${BAKA_REF}" 2>&1 | tee /tmp/debug-bakasu.txt
           if [ -d KernelSU ]; then
