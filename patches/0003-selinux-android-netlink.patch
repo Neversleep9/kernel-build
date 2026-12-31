@@ -1,0 +1,111 @@
+diff --git a/security/selinux/include/classmap.h b/security/selinux/include/classmap.h
+index ec6f1155..bca25846 100644
+--- a/security/selinux/include/classmap.h
++++ b/security/selinux/include/classmap.h
+@@ -100,7 +100,8 @@ struct security_class_mapping secclass_map[] = {
+ 	  { COMMON_IPC_PERMS, NULL } },
+ 	{ "netlink_route_socket",
+ 	  { COMMON_SOCK_PERMS,
+-	    "nlmsg_read", "nlmsg_write", NULL } },
++	    "nlmsg_read", "nlmsg_write", "nlmsg_readpriv", "nlmsg_getneigh",
++	    NULL } },
+ 	{ "netlink_tcpdiag_socket",
+ 	  { COMMON_SOCK_PERMS,
+ 	    "nlmsg_read", "nlmsg_write", NULL } },
+diff --git a/security/selinux/include/security.h b/security/selinux/include/security.h
+index 0464cbb7..fa2acae0 100644
+--- a/security/selinux/include/security.h
++++ b/security/selinux/include/security.h
+@@ -81,6 +81,8 @@ enum {
+ extern int selinux_policycap_netpeer;
+ extern int selinux_policycap_openperm;
+ extern int selinux_policycap_alwaysnetwork;
++extern int selinux_android_netlink_route;
++extern int selinux_android_netlink_getneigh;
+ 
+ /*
+  * type_datum properties
+diff --git a/security/selinux/nlmsgtab.c b/security/selinux/nlmsgtab.c
+index 0714b4c6..afc03d32 100644
+--- a/security/selinux/nlmsgtab.c
++++ b/security/selinux/nlmsgtab.c
+@@ -158,6 +158,11 @@ int selinux_nlmsg_lookup(u16 sclass, u16 nlmsg_type, u32 *perm)
+ 		BUILD_BUG_ON(RTM_MAX != (RTM_NEWNSID + 3));
+ 		err = nlmsg_perm(nlmsg_type, perm, nlmsg_route_perms,
+ 				 sizeof(nlmsg_route_perms));
++		if (!err && nlmsg_type == RTM_GETLINK && selinux_android_netlink_route)
++			*perm = NETLINK_ROUTE_SOCKET__NLMSG_READPRIV;
++		if (!err && (nlmsg_type == RTM_GETNEIGH || nlmsg_type == RTM_GETNEIGHTBL) &&
++		    selinux_android_netlink_getneigh)
++			*perm = NETLINK_ROUTE_SOCKET__NLMSG_GETNEIGH;
+ 		break;
+ 
+ 	case SECCLASS_NETLINK_TCPDIAG_SOCKET:
+diff --git a/security/selinux/ss/policydb.c b/security/selinux/ss/policydb.c
+index b384c4a8..180f42c2 100644
+--- a/security/selinux/ss/policydb.c
++++ b/security/selinux/ss/policydb.c
+@@ -2340,6 +2340,8 @@ int policydb_read(struct policydb *p, void *fp)
+ 	}
+ 	p->reject_unknown = !!(le32_to_cpu(buf[1]) & REJECT_UNKNOWN);
+ 	p->allow_unknown = !!(le32_to_cpu(buf[1]) & ALLOW_UNKNOWN);
++	p->android_netlink_route = !!(le32_to_cpu(buf[1]) & POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE);
++	p->android_netlink_getneigh = !!(le32_to_cpu(buf[1]) & POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH);
+ 
+ 	if (p->policyvers >= POLICYDB_VERSION_POLCAP) {
+ 		rc = ebitmap_read(&p->policycaps, fp);
+@@ -3378,6 +3380,10 @@ int policydb_write(struct policydb *p, void *fp)
+ 		config |= REJECT_UNKNOWN;
+ 	if (p->allow_unknown)
+ 		config |= ALLOW_UNKNOWN;
++	if (p->android_netlink_route)
++		config |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;
++	if (p->android_netlink_getneigh)
++		config |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;
+ 
+ 	/* Write the magic number and string identifiers. */
+ 	buf[0] = cpu_to_le32(POLICYDB_MAGIC);
+diff --git a/security/selinux/ss/policydb.h b/security/selinux/ss/policydb.h
+index 725d5945..91e44886 100644
+--- a/security/selinux/ss/policydb.h
++++ b/security/selinux/ss/policydb.h
+@@ -295,6 +295,8 @@ struct policydb {
+ 	unsigned int policyvers;
+ 
+ 	unsigned int reject_unknown : 1;
++	unsigned int android_netlink_route : 1;
++	unsigned int android_netlink_getneigh : 1;
+ 	unsigned int allow_unknown : 1;
+ 
+ 	u16 process_class;
+@@ -318,6 +320,10 @@ extern int policydb_write(struct policydb *p, void *fp);
+ #define REJECT_UNKNOWN	0x00000002
+ #define ALLOW_UNKNOWN	0x00000004
+ 
++/* Android netlink restrictions, set by the policy */
++#define POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE		(1U << 31)
++#define POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH	(1U << 30)
++
+ #define OBJECT_R "object_r"
+ #define OBJECT_R_VAL 1
+ 
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index ef0083e3..995f1034 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -1993,8 +1993,15 @@ bad:
+ 	goto out;
+ }
+ 
++int selinux_android_netlink_route;
++int selinux_android_netlink_getneigh;
++
+ static void security_load_policycaps(void)
+ {
++	selinux_android_netlink_route = policydb.android_netlink_route;
++	selinux_android_netlink_getneigh = policydb.android_netlink_getneigh;
++	printk(KERN_INFO "SELinux:  android netlink route=%d getneigh=%d\n",
++	       selinux_android_netlink_route, selinux_android_netlink_getneigh);
+ 	selinux_policycap_netpeer = ebitmap_get_bit(&policydb.policycaps,
+ 						  POLICYDB_CAPABILITY_NETPEER);
+ 	selinux_policycap_openperm = ebitmap_get_bit(&policydb.policycaps,
