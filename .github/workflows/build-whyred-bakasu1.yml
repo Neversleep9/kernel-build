@@ -355,8 +355,13 @@ jobs:
           cfg -e NET_SCHED -e NET_SCH_FQ -e NET_SCH_DEFAULT -e DEFAULT_FQ
           # SSG I/O scheduler sebagai default
           cfg -e IOSCHED_SSG -e DEFAULT_SSG -d DEFAULT_CFQ -d DEFAULT_BFQ -d DEFAULT_DEADLINE -d DEFAULT_NOOP -d DEFAULT_SIO -d DEFAULT_FIOPS
+          # rekam log crash
+          cfg -e PSTORE -e PSTORE_CONSOLE -e PSTORE_PMSG -e PSTORE_RAM
           echo "BBR_SYM=$BBR_SYM" >> "$GITHUB_ENV"
           make -C kernel O=out ARCH=arm64 CC=clang olddefconfig
+          for o in PSTORE PSTORE_CONSOLE PSTORE_PMSG PSTORE_RAM; do
+            grep -qx "CONFIG_$o=y" kernel/out/.config || { echo "::error::$o tidak aktif"; exit 1; }
+          done
           grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr3"' kernel/out/.config
           grep -qx 'CONFIG_NET_SCH_FQ=y' kernel/out/.config
           grep -qx "CONFIG_$BBR_SYM=y" kernel/out/.config
@@ -368,7 +373,7 @@ jobs:
           grep -qx 'CONFIG_KSU_SUSFS=y' kernel/out/.config
           grep -qx 'CONFIG_KSU_SELINUX_HIDE_EXPAND=y' kernel/out/.config
           grep -qx 'CONFIG_NOMOUNT=y' kernel/out/.config
-          grep -E "KSU|SUSFS|NOMOUNT|SYSVIPC|PID_NS|IPC_NS|DEVTMPFS" kernel/out/.config
+          grep -E "KSU|SUSFS|NOMOUNT|SYSVIPC|PID_NS|IPC_NS|DEVTMPFS|PSTORE" kernel/out/.config
 
       - name: Cek I/O scheduler
         run: |
@@ -494,8 +499,7 @@ jobs:
             "https://api.telegram.org/bot${TG_TOKEN}/sendRichMessage")
           [ "$HTTP" = 200 ] || { cat tg.json; echo "::error::kirim Telegram gagal ($HTTP)"; exit 1; }
 
-      - name: Upload file lengkap
-        if: ${{ inputs.artifact_scope == 'lengkap' }}
+      - name: Upload file debug
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.meta.outputs.name }}-out
