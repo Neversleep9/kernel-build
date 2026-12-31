@@ -1,0 +1,60 @@
+diff --git a/include/uapi/linux/fcntl.h b/include/uapi/linux/fcntl.h
+index f85ed3a5..48eee86b 100644
+--- a/include/uapi/linux/fcntl.h
++++ b/include/uapi/linux/fcntl.h
+@@ -40,6 +40,7 @@
+ #define F_SEAL_SHRINK	0x0002	/* prevent file from shrinking */
+ #define F_SEAL_GROW	0x0004	/* prevent file from growing */
+ #define F_SEAL_WRITE	0x0008	/* prevent writes */
++#define F_SEAL_FUTURE_WRITE	0x0010	/* prevent future writes while mapped */
+ /* (1U << 31) is reserved for signed error codes */
+ 
+ /*
+diff --git a/mm/shmem.c b/mm/shmem.c
+index aea18fbf..cbeb4adf 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1406,6 +1406,15 @@ out_nomem:
+ 
+ static int shmem_mmap(struct file *file, struct vm_area_struct *vma)
+ {
++	struct shmem_inode_info *info = SHMEM_I(file_inode(file));
++
++	/* existing writable mappings stay, new shared ones are read-only */
++	if ((info->seals & F_SEAL_FUTURE_WRITE) && (vma->vm_flags & VM_SHARED)) {
++		if (vma->vm_flags & VM_WRITE)
++			return -EPERM;
++		vma->vm_flags &= ~VM_MAYWRITE;
++	}
++
+ 	file_accessed(file);
+ 	vma->vm_ops = &shmem_vm_ops;
+ 	return 0;
+@@ -1500,7 +1509,7 @@ shmem_write_begin(struct file *file, struct address_space *mapping,
+ 
+ 	/* i_mutex is held by caller */
+ 	if (unlikely(info->seals)) {
+-		if (info->seals & F_SEAL_WRITE)
++		if (info->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
+ 			return -EPERM;
+ 		if ((info->seals & F_SEAL_GROW) && pos + len > inode->i_size)
+ 			return -EPERM;
+@@ -1959,7 +1968,8 @@ continue_resched:
+ #define F_ALL_SEALS (F_SEAL_SEAL | \
+ 		     F_SEAL_SHRINK | \
+ 		     F_SEAL_GROW | \
+-		     F_SEAL_WRITE)
++		     F_SEAL_WRITE | \
++		     F_SEAL_FUTURE_WRITE)
+ 
+ int shmem_add_seals(struct file *file, unsigned int seals)
+ {
+@@ -2086,7 +2096,7 @@ static long shmem_fallocate(struct file *file, int mode, loff_t offset,
+ 		DECLARE_WAIT_QUEUE_HEAD_ONSTACK(shmem_falloc_waitq);
+ 
+ 		/* protected by i_mutex */
+-		if (info->seals & F_SEAL_WRITE) {
++		if (info->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) {
+ 			error = -EPERM;
+ 			goto out;
+ 		}
