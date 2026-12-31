@@ -179,10 +179,11 @@ jobs:
           python3 /tmp/fix.py
           find . \( -name '*.rej' -o -name '*.orig' \) -delete
 
-      - name: Patch netlink Android (SELinux)
+      - name: Patch netlink Android dan memfd seal
         working-directory: kernel
         run: |
           git apply --verbose "$GITHUB_WORKSPACE/patches-repo/patches/0003-selinux-android-netlink.patch"
+          git apply --verbose "$GITHUB_WORKSPACE/patches-repo/patches/0004-memfd-seal-future-write.patch"
 
       - name: Pasang BakaSU (main)
         working-directory: kernel
