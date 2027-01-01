@@ -1,4 +1,4 @@
-name: Build whyred San-Soda Oldcam-Qti (NoMount + AOSP Clang)
+name: Build Navier Kernel Whyred Oldcam-Qti (NoMount + AOSP Clang)
 
 on:
   workflow_dispatch:
@@ -322,6 +322,13 @@ jobs:
           PY
           python3 /tmp/cn.py
 
+      - name: config.gz harus sesuai config asli
+        working-directory: kernel
+        run: |
+          grep -n -A3 'config_data' kernel/Makefile
+          sed -i 's|^\($(obj)/config_data\.gz:\).*|\1 $(KCONFIG_CONFIG) FORCE|' kernel/Makefile
+          git diff -- kernel/Makefile
+
       - name: Configure whyred_defconfig
         env:
           LOCAL_VERSION: ${{ inputs.local_version }}
@@ -355,6 +362,8 @@ jobs:
           cfg -e NET_SCHED -e NET_SCH_FQ -e NET_SCH_DEFAULT -e DEFAULT_FQ
           # SSG I/O scheduler sebagai default
           cfg -e IOSCHED_SSG -e DEFAULT_SSG -d DEFAULT_CFQ -d DEFAULT_BFQ -d DEFAULT_DEADLINE -d DEFAULT_NOOP -d DEFAULT_SIO -d DEFAULT_FIOPS
+          # modul untuk rkpvb.ko
+          cfg -e MODULES -e MODULE_UNLOAD -d MODULE_SIG -d MODULE_SIG_FORCE
           # rekam log crash
           cfg -e PSTORE -e PSTORE_CONSOLE -e PSTORE_PMSG -e PSTORE_RAM
           echo "BBR_SYM=$BBR_SYM" >> "$GITHUB_ENV"
@@ -362,6 +371,8 @@ jobs:
           for o in PSTORE PSTORE_CONSOLE PSTORE_PMSG PSTORE_RAM; do
             grep -qx "CONFIG_$o=y" kernel/out/.config || { echo "::error::$o tidak aktif"; exit 1; }
           done
+          grep -qx 'CONFIG_MODULES=y' kernel/out/.config
+          grep -qx '# CONFIG_MODULE_SIG_FORCE is not set' kernel/out/.config || ! grep -q '^CONFIG_MODULE_SIG_FORCE=y' kernel/out/.config
           grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr3"' kernel/out/.config
           grep -qx 'CONFIG_NET_SCH_FQ=y' kernel/out/.config
           grep -qx "CONFIG_$BBR_SYM=y" kernel/out/.config
@@ -407,6 +418,9 @@ jobs:
       - name: Verify output
         run: |
           cat kernel/out/include/config/kernel.release
+          # isi config.gz di dalam kernel
+          kernel/scripts/extract-ikconfig kernel/out/vmlinux > /tmp/ikconfig
+          grep -qx 'CONFIG_MODULES=y' /tmp/ikconfig || { echo "::error::config.gz tidak sesuai .config"; exit 1; }
           ls -lh kernel/out/arch/arm64/boot/Image.gz-dtb
           grep UTS_VERSION kernel/out/include/generated/compile.h
           test -n "$(find kernel/out/arch/arm64/boot/dts -name 'sdm636-mtp_whyred-qti.dtb' -print -quit)"
