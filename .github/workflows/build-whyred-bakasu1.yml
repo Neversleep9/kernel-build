@@ -364,6 +364,8 @@ jobs:
           cfg -e IOSCHED_SSG -e DEFAULT_SSG -d DEFAULT_CFQ -d DEFAULT_BFQ -d DEFAULT_DEADLINE -d DEFAULT_NOOP -d DEFAULT_SIO -d DEFAULT_FIOPS
           # modul untuk rkpvb.ko
           cfg -e MODULES -e MODULE_UNLOAD -d MODULE_SIG -d MODULE_SIG_FORCE
+          # modul dimuat dekat kernel, supaya tidak lewat PLT (crash module-plts.c)
+          cfg -d RANDOMIZE_MODULE_REGION_FULL
           # rekam log crash
           cfg -e PSTORE -e PSTORE_CONSOLE -e PSTORE_PMSG -e PSTORE_RAM
           echo "BBR_SYM=$BBR_SYM" >> "$GITHUB_ENV"
@@ -372,6 +374,7 @@ jobs:
             grep -qx "CONFIG_$o=y" kernel/out/.config || { echo "::error::$o tidak aktif"; exit 1; }
           done
           grep -qx 'CONFIG_MODULES=y' kernel/out/.config
+          if grep -qx 'CONFIG_RANDOMIZE_MODULE_REGION_FULL=y' kernel/out/.config; then echo '::error::MODULE_REGION_FULL masih aktif'; exit 1; fi
           grep -qx '# CONFIG_MODULE_SIG_FORCE is not set' kernel/out/.config || ! grep -q '^CONFIG_MODULE_SIG_FORCE=y' kernel/out/.config
           grep -qx 'CONFIG_DEFAULT_TCP_CONG="bbr3"' kernel/out/.config
           grep -qx 'CONFIG_NET_SCH_FQ=y' kernel/out/.config
